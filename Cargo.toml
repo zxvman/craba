@@ -1,0 +1,15 @@
+[package]
+name = "keel"
+version = "0.1.0"
+edition = "2021"
+description = "Take over an interface and carry its packets"
+
+[[bin]]
+name = "keel"
+path = "src/main.rs"
+
+[dependencies]
+anyhow = "1"
+aya = { version = "0.13", default-features = false }
+serde_json = "1"
+signal-hook = "0.3"
