@@ -8,7 +8,7 @@ keel 不分配地址，不拨 VPN，不跑 DHCP，也不创建网卡。地址归
 
 ## 用法
 
-下面就是 unas 上那次 nginx 的接法。命令要 root。目录可以放在任何地方，这里用 `/tmp/keel`。
+下面就是 unas 上那次 nginx 的接法。进程要 root。平时不用手敲命令：systemd 把 keel 拉成常驻进程，它盯着 `/etc/keel` 和本网络命名空间里的网卡。网卡出现、地址变了，或者目录里的文件变了，它马上再处理一次；没有这些事件时，大约每 500 毫秒再看一眼。
 
 开始之前，这些已经在机器上，keel 不负责创建：
 
@@ -24,13 +24,34 @@ nsenter -t "$(podman inspect -f '{{.State.Pid}}' keel-probe)" -n \
     ip route replace default via 10.10.10.1
 ```
 
-### 写文件
-
-一个文件对应一块网卡，文件名就是网卡名。这里只接管出口 `enp2s0`，不要建 `br-svc` 这个文件。
+### 装成常驻进程
 
 ```bash
-mkdir -p /tmp/keel
-cat >/tmp/keel/enp2s0 <<'EOF'
+cargo build --release
+sudo install -m 755 target/release/keel /usr/bin/keel
+sudo install -m 644 systemd/keel.service /etc/systemd/system/keel.service
+sudo systemctl daemon-reload
+sudo systemctl enable --now keel
+```
+
+服务起来后日志里有 `watching /etc/keel`。停服务时改写卸掉，桥、容器和地址都还在。
+
+```bash
+sudo systemctl stop keel
+```
+
+临时看一次、或者测试脚本里，仍可以前台跑某个目录，Ctrl-C 就退出：
+
+```bash
+sudo keel run /tmp/keel
+```
+
+### 写文件
+
+一个文件对应一块网卡，文件名就是网卡名。这里只接管出口 `enp2s0`，不要建 `br-svc` 这个文件。daemon 已经在跑，把文件放进 `/etc/keel` 即可，不用再启动一次。
+
+```bash
+sudo tee /etc/keel/enp2s0 >/dev/null <<'EOF'
 map tcp 18080 10.10.10.5 80
 EOF
 ```
@@ -39,13 +60,7 @@ EOF
 
 出口地址不用写。keel 自己读 `enp2s0` 上现有的 `192.168.5.15`。
 
-### 启动
-
-```bash
-keel run /tmp/keel
-```
-
-标准错误上出现这两行就可以用了：
+`journalctl -u keel -f` 里出现这两行就可以用了：
 
 ```text
 keel: attached enp2s0 addr=192.168.5.15 l3_off=14
@@ -59,7 +74,23 @@ keel: config enp2s0 addr=192.168.5.15 gen=1 maps=1
 - 容器里 `ping 223.5.5.5` 能通。桥上看到的是 `10.10.10.5 -> 223.5.5.5`，网上看到的是 `192.168.5.15 -> 223.5.5.5`。
 - 局域网另一台机器打开 `http://192.168.5.15:18080/`，打开的是容器里的 nginx。
 
-按 Ctrl-C，或者给这个进程发 `SIGTERM`，改写就卸掉。桥、容器和地址都还在。
+删掉 `/etc/keel/enp2s0`，这块网卡上的改写就卸掉。daemon 继续跑，下一次把文件放回去会再挂上。
+
+### VPN 在另一个网络命名空间
+
+主机上这份 keel 看不到那个命名空间里的 `wg0`。再开一份，让它进那个命名空间：
+
+```bash
+sudo mkdir -p /etc/keel/vpn
+sudo tee /etc/keel/vpn/wg0 >/dev/null <<'EOF'
+map tcp 18080 10.10.10.5 80
+EOF
+sudo install -m 644 systemd/keel@.service /etc/systemd/system/keel@.service
+sudo systemctl daemon-reload
+sudo systemctl enable --now keel@vpn
+```
+
+`keel@vpn` 使用 `NetworkNamespacePath=/run/netns/vpn`，所以 `vpn` 这个命名空间要先在。它只读 `/etc/keel/vpn/` 里的文件，接管的是命名空间里面的 `wg0`。主机那份继续读 `/etc/keel/` 下的文件，子目录会被忽略。不要把连进命名空间的那对 veth 放进任何一份目录。
 
 ### 包的两边
 
@@ -91,18 +122,16 @@ map tcp 18080 10.10.10.5 80
 map tcp 18081 10.20.20.2 80
 ```
 
-大约半秒后日志变成 `maps=2`。`http://192.168.5.15:18081/` 进第二个容器。两个容器出去的包，源地址都改成 `192.168.5.15`。
+文件一改，daemon 就会重读。日志变成 `maps=2`。`http://192.168.5.15:18081/` 进第二个容器。两个容器出去的包，源地址都改成 `192.168.5.15`。
 
-删掉一行，这一条转发就没了。删掉 `enp2s0` 这个文件，这块网卡上的改写整个卸掉。
+删掉一行，这一条转发就没了。
 
 ### 只上外网，不发布端口
 
-文件可以是空的：
+文件可以是空的。daemon 在跑的时候：
 
 ```bash
-mkdir -p /tmp/keel
-: >/tmp/keel/enp2s0
-keel run /tmp/keel
+sudo touch /etc/keel/enp2s0
 ```
 
 容器能访问外网。外面没有 `18080` 这种入口。

@@ -1,0 +1,13 @@
+[Unit]
+Description=Keel in network namespace %i
+After=network.target
+
+[Service]
+Type=simple
+ExecStart=/usr/bin/keel run /etc/keel/%i
+NetworkNamespacePath=/run/netns/%i
+Restart=on-failure
+RestartSec=2
+
+[Install]
+WantedBy=multi-user.target

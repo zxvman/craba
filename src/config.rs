@@ -6,6 +6,7 @@ use anyhow::{bail, Context, Result};
 
 pub const RULE_PREF_BASE: u32 = 20000;
 pub const RULE_PREF_END: u32 = 20999;
+pub const DEFAULT_DIR: &str = "/etc/keel";
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct PortMap {
@@ -69,7 +70,8 @@ pub fn parse_spec(name: &str, text: &str) -> Result<IfaceSpec> {
         if line.is_empty() {
             continue;
         }
-        parse_line(&mut spec, line).with_context(|| format!("{}:{}: {line}", spec.name, lineno + 1))?;
+        parse_line(&mut spec, line)
+            .with_context(|| format!("{}:{}: {line}", spec.name, lineno + 1))?;
     }
     spec.rules.sort();
     spec.routes.sort();
@@ -88,10 +90,19 @@ fn parse_line(spec: &mut IfaceSpec, line: &str) -> Result<()> {
             let ext_port = parse_port(ext_port)?;
             let internal_port = parse_port(internal_port)?;
             let internal_ip: Ipv4Addr = ip.parse().context("internal address")?;
-            if spec.maps.iter().any(|m| m.proto == proto && m.ext_port == ext_port) {
+            if spec
+                .maps
+                .iter()
+                .any(|m| m.proto == proto && m.ext_port == ext_port)
+            {
                 bail!("duplicate map {proto}/{ext_port}");
             }
-            spec.maps.push(PortMap { proto, ext_port, internal_ip, internal_port });
+            spec.maps.push(PortMap {
+                proto,
+                ext_port,
+                internal_ip,
+                internal_port,
+            });
         }
         ["from", cidr, "table", table] => {
             let cidr = parse_cidr(cidr)?.to_string();
@@ -101,13 +112,21 @@ fn parse_line(spec: &mut IfaceSpec, line: &str) -> Result<()> {
         ["route", cidr, "dev", "table", table] => {
             let cidr = parse_cidr(cidr)?.to_string();
             let table = parse_table(table)?;
-            spec.routes.push(OwnedRoute { cidr, via: None, table });
+            spec.routes.push(OwnedRoute {
+                cidr,
+                via: None,
+                table,
+            });
         }
         ["route", cidr, "via", gw, "table", table] => {
             let cidr = parse_cidr(cidr)?.to_string();
             let via: Ipv4Addr = gw.parse().context("nexthop")?;
             let table = parse_table(table)?;
-            spec.routes.push(OwnedRoute { cidr, via: Some(via), table });
+            spec.routes.push(OwnedRoute {
+                cidr,
+                via: Some(via),
+                table,
+            });
         }
         _ => bail!("want `map`, `from`, or `route`"),
     }
