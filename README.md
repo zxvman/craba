@@ -4,9 +4,9 @@
 
 名字取自 crab（Rust 的螃蟹）和底座。容器运行时只把网络建出来，比如桥或 veth。伪装、静态端口转发，以及文件里声明的策略路由，交给 craba。
 
-craba 不分配地址，不拨 VPN，不跑 DHCP，也不创建网卡。地址归创建这块网卡的人。网卡名放进接管目录之后，craba 只搬包：读网卡上已经有的 IPv4，把从这块网卡转发出去的包源地址改成它，回来的包改回去，并按文件做端口映射。
+craba 不分配地址，不拨 VPN，不跑 DHCP，也不创建网卡。地址归创建这块网卡的人。在 `config.toml` 里用 `[[iface]] name = "..."` 声明出口之后，craba 只搬包：读网卡上已经有的 IPv4，把从这块网卡转发出去的包源地址改成它，回来的包改回去，并按这份配置做端口映射。
 
-放进目录的是出口，例如物理口、WireGuard、tun，或者想让流量从它出去的 veth。容器桥不要放进去。桥上的直连路由留着。桥也被接管的话，发往桥内地址的包会被改成桥自己的地址。
+写进 `[[iface]]` 的是出口，例如物理口、WireGuard、tun，或者想让流量从它出去的 veth。容器桥不要写进去。桥上的直连路由留着。桥也被接管的话，发往桥内地址的包会被改成桥自己的地址。
 
 ## 用法
 
@@ -58,7 +58,11 @@ sudo craba migrate /etc/craba
 
 ### 写文件
 
-一个文件对应一块网卡，文件名是 `<网卡>.toml`。这里只接管出口 `enp2s0`，不要建 `br-svc.toml`。daemon 已经在跑，把文件放进 `/etc/craba` 即可，不用再启动一次。
+目录里放一份 `config.toml`，用 `[[iface]]` 声明要监听的出口。每块网卡自己的 `[iface.nat]`、`[[iface.map]]`、`[iface.policy]`。没有写进 `[[iface]]` 的网卡不会挂 TC。这里只接管出口 `enp2s0`，不要给 `br-svc` 写一段。daemon 已经在跑，改文件即可，不用再启动一次。
+
+网卡名写在 `name` 里。不要写成 `[iface.enp2s0]`，`vlan.100` 这种带点的名字会被 TOML 拆开。
+
+没有 `config.toml` 时，仍可读 `<网卡>.toml`（文件名即网卡名）。两份同时在的话只认 `config.toml`。
 
 旧的无扩展名文件不会加载。目录里如果还有这种文件，跑一次：
 
@@ -66,21 +70,24 @@ sudo craba migrate /etc/craba
 sudo craba migrate /etc/craba
 ```
 
-会写出 `<网卡>.toml`，原文改名为 `<网卡>.bak`。
+会写出 `<网卡>.toml`，原文改名为 `<网卡>.bak`。已经有 `config.toml` 时，把迁出来的内容拷进对应的 `[[iface]]`。
 
 ```bash
-sudo tee /etc/craba/enp2s0.toml >/dev/null <<'EOF'
-[[map]]
+sudo tee /etc/craba/config.toml >/dev/null <<'EOF'
+[[iface]]
+name = "enp2s0"
+
+[[iface.map]]
 proto = "tcp"
 ext = "8080"
 dst = "10.10.10.20:80"
 
-[[map]]
+[[iface.map]]
 proto = "tcp"
 ext = "2283"
 dst = "10.10.10.10:2283"
 
-[[map]]
+[[iface.map]]
 proto = "tcp"
 ext = "8096"
 dst = "10.10.10.7:8096"
@@ -118,7 +125,7 @@ nextcloud 会核对 Host。`192.168.5.15:8080` 要写进它的 `trusted_domains`
 
 容器里 `ping 223.5.5.5` 能通。桥上看到的是容器桥地址，网上看到的是 `192.168.5.15`。
 
-删掉 `/etc/craba/enp2s0.toml`，这块网卡上的改写就卸掉。daemon 继续跑，下一次把文件放回去会再挂上。
+从 `config.toml` 里删掉这段 `[[iface]]`，这块网卡上的改写就卸掉。daemon 继续跑，下一次把这段写回去会再挂上。
 
 ### VPN 在另一个网络命名空间
 
@@ -126,8 +133,11 @@ nextcloud 会核对 Host。`192.168.5.15:8080` 要写进它的 `trusted_domains`
 
 ```bash
 sudo mkdir -p /etc/craba/vpn
-sudo tee /etc/craba/vpn/wg0.toml >/dev/null <<'EOF'
-[[map]]
+sudo tee /etc/craba/vpn/config.toml >/dev/null <<'EOF'
+[[iface]]
+name = "wg0"
+
+[[iface.map]]
 proto = "tcp"
 ext = "8080"
 dst = "10.10.10.20:80"
@@ -137,7 +147,7 @@ sudo systemctl daemon-reload
 sudo systemctl enable --now craba@vpn
 ```
 
-`craba@vpn` 使用 `NetworkNamespacePath=/run/netns/vpn`，所以 `vpn` 这个命名空间要先在。它只读 `/etc/craba/vpn/` 里的文件，接管的是命名空间里面的 `wg0`。主机那份继续读 `/etc/craba/` 下的文件，子目录会被忽略。不要把连进命名空间的那对 veth 放进任何一份目录。
+`craba@vpn` 使用 `NetworkNamespacePath=/run/netns/vpn`，所以 `vpn` 这个命名空间要先在。它只读 `/etc/craba/vpn/` 里的文件，接管的是命名空间里面的 `wg0`。主机那份继续读 `/etc/craba/config.toml`，子目录会被忽略。不要把连进命名空间的那对 veth 写进任何一份配置。
 
 ### 包的两边
 
@@ -162,14 +172,34 @@ nextcloud 的应答离开 enp2s0 时，源地址改回 192.168.5.15，源端口�
 
 ### 再加一条
 
-文件里再加一段 `[[map]]` 就行，不用重启。daemon 重读后，日志里的 `maps=` 变成新的条数。删掉一段，这一条转发就没了。两个容器出去的包，源地址都改成 `192.168.5.15`。
+在这块网卡下面再加一段 `[[iface.map]]` 就行，不用重启。daemon 重读后，日志里的 `maps=` 变成新的条数。删掉一段，这一条转发就没了。两个容器出去的包，源地址都改成 `192.168.5.15`。
+
+另一块出口用另一段 `[[iface]]`，策略互不影响：
+
+```toml
+[[iface]]
+name = "enp2s0"
+
+[[iface.map]]
+proto = "tcp"
+ext = "8080"
+dst = "10.10.10.20:80"
+
+[[iface]]
+name = "wg0"
+
+[iface.nat]
+masquerade = true
+masq_from = ["10.10.10.0/24"]
+```
 
 ### 只上外网，不发布端口
 
-文件可以是空的。daemon 在跑的时候：
+只声明网卡、不写 `[[iface.map]]`：
 
-```bash
-sudo touch /etc/craba/enp2s0.toml
+```toml
+[[iface]]
+name = "enp2s0"
 ```
 
 容器能访问外网。外面没有 `8080` 这种入口。
@@ -177,7 +207,7 @@ sudo touch /etc/craba/enp2s0.toml
 UDP 同样写一段，比如把外面的 `9000` 送到容器的 `9000`：
 
 ```toml
-[[map]]
+[[iface.map]]
 proto = "udp"
 ext = "9000"
 dst = "10.10.10.20:9000"
@@ -186,31 +216,59 @@ dst = "10.10.10.20:9000"
 只伪装某几段、或内网互访不要改写：
 
 ```toml
-[nat]
+[iface.nat]
 masquerade = true
 masq_from = ["10.10.10.0/24"]
 nomask_to = ["10.0.0.0/8", "172.16.0.0/12", "192.168.0.0/16"]
 ```
 
-过滤只作用于转发流量。DNAT 命中和已经建立的连接直接放行：
+过滤只作用于**转发**流量。发往这块网卡自己地址、又没有命中 `[[iface.map]]` 的包（SSH、本机服务）一律放过，`ingress = "deny"` 不会掐死 SSH。
 
 ```toml
-[policy]
+[iface.policy]
 egress = "allow"
 ingress = "deny"
 
-[[filter]]
+[[iface.filter]]
 action = "allow"
 dir = "ingress"
 from = "192.168.5.0/24"
 to = "10.10.10.0/24"
 ```
 
-运行时加一条映射（文件仍是基线，进程退出后 overlay 消失）：
+某条发布端口只允许指定来源：
+
+```toml
+[[iface.map]]
+proto = "tcp"
+ext = "8080"
+dst = "10.10.10.20:80"
+allow_from = ["192.168.5.0/24"]
+```
+
+删掉一条 `[[iface.map]]` 后，对应的 conntrack 会清掉，这条映射上的已建立连接马上失效。其它映射的连接不受影响。超时（默认 TCP 600 秒、UDP 300 秒、SYN 6 秒）只清过期项。
+
+IPv6 伪装默认关闭。要开的话写 `masquerade6 = true`。`masq_from` / `nomask_*` 里可以混写 v4 和 v6 网段。IPv6 会跳过最多 4 层扩展头（Hop-by-hop / Routing / Dest / Auth）。首片把端口记进 `frag6_map`，后续分片按这份缓存改地址；没有缓存的后续分片丢掉。ICMPv6 差错（1/2/3/4）按 wire 五元组查反向 conntrack，再改内嵌头。
+
+从容器访问出口自己的发布端口，需要让 LAN 口也做 DNAT（不要把 LAN 口当成伪装出口）：
+
+```toml
+[iface.nat]
+redirect_from = ["r-lan"]
+```
+
+`redirect_from` 在这些网卡上做发布端口的 hairpin：进来时只改目的地址，出去时把源改成这块网卡自己的地址，回包才能再走 NAT。不要把 unas 的 `enp1s0` 写进去。
+
+运行时看哪些出口在做 NAT / 重定向，或临时加一条映射（socket 仅 root，进程退出后 overlay 消失）：
 
 ```bash
+echo STATUS | sudo socat - UNIX-CONNECT:/run/craba.sock
 echo 'MAP ADD enp2s0 tcp 18080 10.10.10.20 80' | sudo socat - UNIX-CONNECT:/run/craba.sock
 ```
+
+`STATUS` 会列出正在接管的网卡、地址、`redirect_from` 附件，以及每条 `tcp/udp` 映射（v6 映射写成 `tcp6` / `udp6`）。`MAP ADD` 的内部地址可以是 v4 或 v6。只有 `config.toml` 里声明了的出口才会挂 TC；容器桥不要写进去。
+
+`[[iface.map6]]` 同样可以写 `allow_from`，最多 4 个前缀。
 
 ### 日志
 
@@ -224,19 +282,22 @@ craba: stats enp2s0 snat=2 dnat=1 rev=3 err=0
 
 主机已经有默认路由时，上面的文件就够了，不用写路由。
 
-只有某一段来源必须走另一张表时才加。例如 `10.20.20.0/24` 查表 `110`，这张表的默认路由从 `enp2s0` 经 `192.168.5.1` 出去。还是写在 `enp2s0` 这个文件里：
+只有某一段来源必须走另一张表时才加。例如 `10.20.20.0/24` 查表 `110`，这张表的默认路由从 `enp2s0` 经 `192.168.5.1` 出去。写在这块网卡自己的 `[[iface]]` 里：
 
 ```toml
-[[map]]
+[[iface]]
+name = "enp2s0"
+
+[[iface.map]]
 proto = "tcp"
 ext = "8080"
 dst = "10.10.10.20:80"
 
-[[rule]]
+[[iface.rule]]
 from = "10.20.20.0/24"
 table = 110
 
-[[route]]
+[[iface.route]]
 dst = "0.0.0.0/0"
 via = "192.168.5.1"
 table = 110
@@ -244,7 +305,7 @@ table = 110
 
 `from` 变成 `ip rule`，优先级从 20000 起。`route` 变成协议号 200 的路由。进程退出或文件删掉后，只删这些。表号不要用 0 和 253–255。网段要写网络地址，`10.20.20.0/24` 可以，`10.20.20.2/24` 不行。
 
-`#` 后面到行尾是注释。craba 大约每 500 毫秒重读目录。网卡还没出现就先跳过；网卡在但还没有 IPv4 时，路由会装上，包改写要等地址出现。
+`#` 后面到行尾是注释。craba 大约每 500 毫秒重读目录。网卡还没出现就先跳过。写了 `addr = "固定 IP"` 时，网卡上还没有 IPv4 也能挂载。只有全局 IPv6、没有 IPv4 的出口也会挂上，只做 v6。
 
 ## 和主机防火墙的关系
 
@@ -252,7 +313,7 @@ TC ingress 早于 netfilter PREROUTING，主机防火墙看到的入站包已经
 
 本机自己发出的包（`ingress_ifindex == 0`，或 `bpf_fib_lookup` 判定非转发）不改写。SSH 还在。
 
-每块出口一份 conntrack。两块网卡之间不共享，避免一份 BPF 对象绑两块出口。
+每块出口一份 conntrack。两块网卡之间不共享，避免一份 BPF 对象绑两块出口。一个网络命名空间里只跑一份 craba；启动时会清掉这个 netns 里优先级 20000–20999 的 rule 和 `proto 200` 的路由。
 
 ## 构建
 
@@ -283,7 +344,7 @@ cargo build
 sudo CRABA=target/debug/craba tests/netns.sh
 ```
 
-覆盖了伪装后的 ping、TCP 映射、UDP 映射、策略路由的添加和删除、tun（`l3_off=0`），以及卸下之后同一条 ping 失败。脚本打印 `ok`。
+覆盖了伪装后的 ping、双源 ICMP 回包、TCP/UDP 映射、ingress deny 仍达本机（含 v6 第二地址）、`redirect_from` hairpin、策略路由的添加和删除、tun（`l3_off=0`），以及卸下之后同一条 ping 失败。脚本打印 `ok`。
 
 ### arch 上的真实外网
 

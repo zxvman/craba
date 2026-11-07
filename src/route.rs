@@ -25,15 +25,22 @@ pub fn assign_rules(rules: &[(String, FromRule)]) -> Vec<LiveRule> {
     let mut used = BTreeSet::new();
     let mut out = Vec::new();
     for (iface, rule) in rules {
-        let mut pref = rule.pref.unwrap_or_else(|| hash_pref(iface, &rule.cidr, rule.table));
-        if rule.pref.is_none() {
-            while used.contains(&pref) {
-                pref = if pref >= RULE_PREF_END {
-                    RULE_PREF_BASE
-                } else {
-                    pref + 1
-                };
-            }
+        let requested = rule.pref;
+        let mut pref = requested.unwrap_or_else(|| hash_pref(iface, &rule.cidr, rule.table));
+        while used.contains(&pref) {
+            pref = if pref >= RULE_PREF_END {
+                RULE_PREF_BASE
+            } else {
+                pref + 1
+            };
+        }
+        if requested.is_some() && requested != Some(pref) {
+            eprintln!(
+                "craba: pref {} collides, using {pref} for {} {}",
+                requested.unwrap(),
+                iface,
+                rule.cidr
+            );
         }
         used.insert(pref);
         out.push(LiveRule {
@@ -81,16 +88,32 @@ pub fn sync(rules: &[LiveRule], routes: &BTreeSet<LiveRoute>) -> Result<()> {
     }
     for rule in rules {
         if !current_rules.contains(rule) {
-            ip(&[
+            let pref = rule.pref.to_string();
+            let table = rule.table.to_string();
+            if let Err(err) = ip(&[
                 "rule",
                 "add",
                 "pref",
-                &rule.pref.to_string(),
+                &pref,
                 "from",
                 &rule.cidr,
                 "lookup",
-                &rule.table.to_string(),
-            ])?;
+                &table,
+                "proto",
+                "200",
+            ]) {
+                eprintln!("craba: rule add with proto 200 failed ({err:#}), retrying");
+                ip(&[
+                    "rule",
+                    "add",
+                    "pref",
+                    &pref,
+                    "from",
+                    &rule.cidr,
+                    "lookup",
+                    &table,
+                ])?;
+            }
             log(format!("rule add pref={} from={} table={}", rule.pref, rule.cidr, rule.table));
         }
     }
@@ -168,6 +191,18 @@ fn list_rules() -> Result<Vec<LiveRule>> {
         };
         if !(RULE_PREF_BASE as u64..=RULE_PREF_END as u64).contains(&pref) {
             continue;
+        }
+        if let Some(proto) = json_u32(item.get("protocol")) {
+            if proto != 200 && proto != 0 {
+                continue;
+            }
+        } else if let Some(proto) = item.get("protocol").and_then(|v| v.as_str()) {
+            if proto != "200" && proto != "unspec" && proto != "kernel" {
+                // keep pref-range rules without proto tag for compatibility
+                if proto != "static" {
+                    continue;
+                }
+            }
         }
         let Some(src) = item.get("src").and_then(|v| v.as_str()) else {
             continue;

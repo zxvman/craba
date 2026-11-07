@@ -6,11 +6,11 @@ mod link;
 mod route;
 mod watch;
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::env;
 use std::fs::{self, File, OpenOptions};
 use std::io::{self, Write};
-use std::net::Ipv4Addr;
+use std::net::{Ipv4Addr, Ipv6Addr};
 use std::os::unix::io::AsRawFd;
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
@@ -22,19 +22,23 @@ use std::time::Duration;
 use anyhow::{bail, Context, Result};
 
 use crate::config::{load_dir, migrate_dir, AddrMode, FromRule, IfaceSpec, L3Mode, OwnedRoute};
-use crate::control::Overlay;
+use crate::control::{IfaceSnap, Overlay, Snapshot};
 use crate::dataplane::Attached;
 use crate::link::{inspect, Presence};
 use crate::route::{assign_rules, desired_routes, sweep_startup, sync};
 
 struct Live {
     addr: Ipv4Addr,
+    addr6: Option<Ipv6Addr>,
     l3_off: u32,
     gen: u32,
     spec: IfaceSpec,
     extra: Vec<config::PortMap>,
+    extra6: Vec<config::PortMap6>,
     attached: Attached,
+    redirects: HashMap<String, Attached>,
     stats: [u64; 8],
+    last_gc: u64,
 }
 
 fn main() -> ExitCode {
@@ -71,8 +75,9 @@ fn run() -> Result<()> {
 
     sweep_startup().context("sweep leftover craba routes")?;
     let overlay = Arc::new(Mutex::new(Overlay::default()));
+    let snap = Arc::new(Mutex::new(Snapshot::default()));
     let sock = control::sock_path(&dir);
-    if let Err(err) = control::spawn(sock.clone(), Arc::clone(&overlay)) {
+    if let Err(err) = control::spawn(sock.clone(), Arc::clone(&overlay), Arc::clone(&snap)) {
         eprintln!("craba: control socket off: {err:#}");
     } else {
         log(format!("control {}", sock.display()));
@@ -89,7 +94,7 @@ fn run() -> Result<()> {
 
     let mut live: HashMap<String, Live> = HashMap::new();
     while !stop.load(Ordering::Relaxed) {
-        if let Err(err) = reconcile(&dir, &mut live, &overlay) {
+        if let Err(err) = reconcile(&dir, &mut live, &overlay, &snap) {
             eprintln!("craba: {err:#}");
             let _ = io::stderr().flush();
         }
@@ -165,7 +170,9 @@ craba 常驻监视接管目录里的网卡，只做包的搬运。
 `craba run` 用在测试，或另一个网络命名空间里的那一份。
 `craba migrate` 把旧的行式文件转成 `<网卡>.toml`，原文改名为 `<网卡>.bak`。
 
-文件名是 `<网卡>.toml`。控制面是 unix socket：`/run/craba.sock`（或目录里的 `craba.sock`）。
+默认读 `{dir}/config.toml`，用 `[[iface]] name = \"...\"` 声明要接管的出口，每块网卡自己的 `[iface.nat]` / `[[iface.map]]`。没有 config.toml 时退回 `<网卡>.toml`（文件名即网卡名）。NAT 和端口转发只发生在声明了的出口上。
+控制面 unix socket：`/run/craba.sock`（或目录里的 `craba.sock`），权限 0600，仅 root。
+  STATUS
   LIST
   MAP ADD <iface> tcp|udp <ext> <ip> <port>
   MAP DEL <iface> tcp|udp <ext>
@@ -201,9 +208,10 @@ fn reconcile(
     dir: &PathBuf,
     live: &mut HashMap<String, Live>,
     overlay: &Mutex<Overlay>,
+    snap: &Mutex<Snapshot>,
 ) -> Result<()> {
     let specs = load_dir(dir)?;
-    let extra_all = overlay.lock().unwrap();
+    let extra_all = overlay.lock().unwrap().clone();
     let mut ready: HashMap<String, (IfaceSpec, link::LinkAddr)> = HashMap::new();
     let mut rule_inputs: Vec<(String, FromRule)> = Vec::new();
     let mut route_inputs: Vec<(String, OwnedRoute)> = Vec::new();
@@ -215,7 +223,7 @@ fn reconcile(
                 continue;
             }
             Ok(Presence::Missing) => {}
-            Ok(Presence::NoAddr { .. } | Presence::Ready(_)) => {
+            Ok(Presence::Present(mut info)) => {
                 rule_inputs.extend(
                     spec.rules
                         .iter()
@@ -228,12 +236,11 @@ fn reconcile(
                         .cloned()
                         .map(|route| (spec.name.clone(), route)),
                 );
-                match inspect(&spec.name) {
-                    Ok(Presence::Ready(addr)) => {
-                        ready.insert(spec.name.clone(), (spec, addr));
-                    }
-                    Ok(_) => {}
-                    Err(err) => eprintln!("craba: skip {}: {err:#}", spec.name),
+                if let AddrMode::Fixed(ip) = spec.addr {
+                    info.addr = Some(ip);
+                }
+                if info.addr.is_some() || info.addr6.is_some() {
+                    ready.insert(spec.name.clone(), (spec, info));
                 }
             }
         }
@@ -253,16 +260,16 @@ fn reconcile(
         log(format!("detached {name}"));
     }
 
+    let enrolled: HashSet<String> = ready.keys().cloned().collect();
     for (name, (spec, mut addr)) in ready {
-        if let AddrMode::Fixed(ip) = spec.addr {
-            addr.addr = ip;
-        }
+        let v4 = addr.addr.unwrap_or(Ipv4Addr::UNSPECIFIED);
         addr.l3_off = match spec.l3 {
             L3Mode::Ether => 14,
             L3Mode::Raw => 0,
             L3Mode::Auto => addr.l3_off,
         };
         let extra = extra_all.maps.get(&name).cloned().unwrap_or_default();
+        let extra6 = extra_all.maps6.get(&name).cloned().unwrap_or_default();
         let recreate = live
             .get(&name)
             .is_some_and(|item| item.l3_off != addr.l3_off);
@@ -276,18 +283,24 @@ fn reconcile(
                     live.insert(
                         name.clone(),
                         Live {
-                            addr: addr.addr,
+                            addr: v4,
+                            addr6: addr.addr6,
                             l3_off: addr.l3_off,
                             gen: 0,
                             spec: spec.clone(),
                             extra: Vec::new(),
+                            extra6: Vec::new(),
                             attached,
+                            redirects: HashMap::new(),
                             stats: [0; 8],
+                            last_gc: 0,
                         },
                     );
                     log(format!(
-                        "attached {name} addr={} l3_off={}",
-                        addr.addr, addr.l3_off
+                        "attached {name} addr={v4} l3_off={} masq={} maps={}",
+                        addr.l3_off,
+                        spec.masquerade as u8,
+                        spec.maps.len()
                     ));
                 }
                 Err(err) => {
@@ -297,10 +310,11 @@ fn reconcile(
             }
         }
         let item = live.get_mut(&name).context("live iface")?;
-        let addr_changed = item.addr != addr.addr || item.gen == 0;
+        let addr_changed = item.addr != v4 || item.addr6 != addr.addr6 || item.gen == 0;
         let need = addr_changed
             || item.spec != spec
             || item.extra != extra
+            || item.extra6 != extra6
             || item.l3_off != addr.l3_off;
         if addr_changed {
             item.gen = item.gen.wrapping_add(1).max(1);
@@ -309,28 +323,51 @@ fn reconcile(
             if item.gen == 0 {
                 item.gen = 1;
             }
-            item.addr = addr.addr;
-            item.spec = spec.clone();
-            item.extra = extra.clone();
             if let Err(err) = item.attached.configure(
                 &spec,
-                addr.addr,
+                v4,
                 addr.addr6,
                 addr.l3_off,
                 item.gen,
                 &extra,
+                &extra6,
+                false,
+                v4,
             ) {
                 eprintln!("craba: config {name}: {err:#}");
                 continue;
             }
+            item.addr = v4;
+            item.addr6 = addr.addr6;
+            item.spec = spec.clone();
+            item.extra = extra.clone();
+            item.extra6 = extra6.clone();
             log(format!(
-                "config {name} addr={} gen={} maps={}",
-                addr.addr,
+                "config {name} addr={v4} gen={} maps={}",
                 item.gen,
-                spec.maps.len() + extra.len()
+                spec.maps.len() + extra.len() + spec.maps6.len() + extra6.len()
             ));
+            if let Err(err) = sync_redirects(
+                item,
+                &spec,
+                v4,
+                addr.addr6,
+                item.gen,
+                &extra,
+                &extra6,
+                &enrolled,
+            ) {
+                eprintln!("craba: redirect {name}: {err:#}");
+            }
         }
-        let _ = item.attached.gc(now_ns(), &spec);
+        let now = now_ns();
+        if now.saturating_sub(item.last_gc) >= 30_000_000_000 {
+            let _ = item.attached.gc(now, &spec);
+            for redir in item.redirects.values_mut() {
+                let _ = redir.gc(now, &spec);
+            }
+            item.last_gc = now;
+        }
         if let Ok(stats) = item.attached.stats() {
             if stats != item.stats {
                 log(format!(
@@ -340,6 +377,88 @@ fn reconcile(
                 item.stats = stats;
             }
         }
+    }
+    let mut ifaces = Vec::new();
+    for (name, item) in live.iter() {
+        let mut maps = item.spec.maps.clone();
+        maps.extend(item.extra.iter().cloned());
+        let mut maps6 = item.spec.maps6.clone();
+        maps6.extend(item.extra6.iter().cloned());
+        let mut redirects: Vec<String> = item.redirects.keys().cloned().collect();
+        redirects.sort();
+        ifaces.push(IfaceSnap {
+            name: name.clone(),
+            addr: item.addr.to_string(),
+            addr6: item.addr6.map(|a| a.to_string()),
+            l3_off: item.l3_off,
+            masquerade: item.spec.masquerade,
+            masquerade6: item.spec.masquerade6,
+            maps,
+            maps6,
+            redirects,
+        });
+    }
+    ifaces.sort_by(|a, b| a.name.cmp(&b.name));
+    snap.lock().unwrap().ifaces = ifaces;
+    Ok(())
+}
+
+fn sync_redirects(
+    item: &mut Live,
+    spec: &IfaceSpec,
+    v4: Ipv4Addr,
+    addr6: Option<Ipv6Addr>,
+    gen: u32,
+    extra: &[config::PortMap],
+    extra6: &[config::PortMap6],
+    enrolled: &HashSet<String>,
+) -> Result<()> {
+    let want: std::collections::HashSet<String> = spec
+        .redirect_from
+        .iter()
+        .filter(|n| *n != &spec.name)
+        .cloned()
+        .collect();
+    item.redirects.retain(|n, _| want.contains(n));
+    for ifname in &want {
+        if enrolled.contains(ifname) {
+            eprintln!("craba: skip redirect {ifname}: has its own takeover file");
+            continue;
+        }
+        let info = match inspect(ifname)? {
+            Presence::Present(info) => info,
+            Presence::Missing => continue,
+        };
+        let l3 = match spec.l3 {
+            L3Mode::Ether => 14,
+            L3Mode::Raw => 0,
+            L3Mode::Auto => info.l3_off,
+        };
+        let Some(self_ip) = info.addr else {
+            continue;
+        };
+        if !item.redirects.contains_key(ifname) {
+            let attached = Attached::open(ifname, l3)?;
+            log(format!(
+                "attached {ifname} redirect-for {} addr={v4} l3_off={l3}",
+                spec.name
+            ));
+            item.redirects.insert(ifname.clone(), attached);
+        }
+        let mut rspec = spec.clone();
+        rspec.masquerade = false;
+        rspec.masquerade6 = false;
+        rspec.policy_egress_deny = false;
+        rspec.policy_ingress_deny = false;
+        rspec.filters.clear();
+        item.redirects.get_mut(ifname).unwrap().configure(
+            &rspec, v4, addr6, l3, gen, extra, extra6, true, self_ip,
+        )?;
+        log(format!(
+            "config {ifname} redirect-for {} maps={}",
+            spec.name,
+            spec.maps.len() + extra.len()
+        ));
     }
     Ok(())
 }

@@ -7,7 +7,7 @@ use aya::programs::tc::{qdisc_add_clsact, SchedClassifierLink};
 use aya::programs::{SchedClassifier, TcAttachType};
 use aya::{Ebpf, Pod};
 
-use crate::config::{raw_ip, raw_port, Cidr4, CompiledFilter, IfaceSpec, PortMap, PortMap6};
+use crate::config::{raw_ip, raw_port, Cidr4, Cidr6, CompiledFilter, IfaceSpec, PortMap, PortMap6};
 
 const BPF_OBJ: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/craba.bpf.o"));
 
@@ -18,6 +18,10 @@ const F_MASQ_FROM: u32 = 8;
 const F_NOMASK_FROM: u32 = 16;
 const F_NOMASK_TO: u32 = 32;
 const F_MASQ6: u32 = 64;
+const F_MASQ_FROM6: u32 = 128;
+const F_NOMASK_FROM6: u32 = 256;
+const F_NOMASK_TO6: u32 = 512;
+const F_HAIRPIN: u32 = 1024;
 
 #[repr(C)]
 #[derive(Clone, Copy)]
@@ -31,6 +35,7 @@ struct Cfg {
     udp_sec: u32,
     syn_sec: u32,
     ext_ip6: [u32; 4],
+    self_ip: u32,
 }
 
 #[repr(C)]
@@ -47,7 +52,10 @@ struct DnatKey {
 struct DnatVal {
     ip: u32,
     port: u16,
-    pad: u16,
+    nfrom: u8,
+    pad: u8,
+    from_net: [u32; 4],
+    from_mask: [u32; 4],
 }
 
 #[repr(C)]
@@ -55,7 +63,10 @@ struct DnatVal {
 struct Dnat6Val {
     ip: [u32; 4],
     port: u16,
-    pad: u16,
+    nfrom: u8,
+    pad: u8,
+    from_net: [u32; 16],
+    from_mask: [u32; 16],
 }
 
 #[repr(C)]
@@ -102,6 +113,32 @@ struct CtVal {
     last_seen: u64,
 }
 
+#[repr(C)]
+#[derive(Clone, Copy)]
+struct Ct6Key {
+    src: [u32; 4],
+    dst: [u32; 4],
+    sport: u16,
+    dport: u16,
+    proto: u8,
+    pad: [u8; 3],
+}
+
+#[repr(C)]
+#[derive(Clone, Copy)]
+struct Ct6Val {
+    new_src: [u32; 4],
+    new_dst: [u32; 4],
+    new_sport: u16,
+    new_dport: u16,
+    do_src: u8,
+    do_dst: u8,
+    flags: u8,
+    pad: u8,
+    gen: u32,
+    last_seen: u64,
+}
+
 unsafe impl Pod for Cfg {}
 unsafe impl Pod for DnatKey {}
 unsafe impl Pod for DnatVal {}
@@ -109,16 +146,23 @@ unsafe impl Pod for Dnat6Val {}
 unsafe impl Pod for FilterRule {}
 unsafe impl Pod for CtKey {}
 unsafe impl Pod for CtVal {}
+unsafe impl Pod for Ct6Key {}
+unsafe impl Pod for Ct6Val {}
 
 pub struct Attached {
     bpf: Ebpf,
     _egress: SchedClassifierLink,
     _ingress: SchedClassifierLink,
+    _egress6: Option<SchedClassifierLink>,
+    _ingress6: Option<SchedClassifierLink>,
     dnat_keys: Vec<DnatKey>,
     dnat6_keys: Vec<DnatKey>,
     lpm_src: Vec<(u32, u32)>,
     lpm_nsrc: Vec<(u32, u32)>,
     lpm_ndst: Vec<(u32, u32)>,
+    lpm_src6: Vec<(u32, [u8; 16])>,
+    lpm_nsrc6: Vec<(u32, [u8; 16])>,
+    lpm_ndst6: Vec<(u32, [u8; 16])>,
 }
 
 impl Attached {
@@ -131,22 +175,53 @@ impl Attached {
         }
         let aligned = BPF_OBJ.to_vec();
         let mut bpf = Ebpf::load(&aligned).map_err(|err| anyhow::anyhow!("{err:?}"))?;
-        let (egress_name, ingress_name) = if l3_off == 0 {
-            ("craba_egress_l3", "craba_ingress_l3")
+        let (egress_name, ingress_name, egress6, ingress6) = if l3_off == 0 {
+            (
+                "craba_egress_l3",
+                "craba_ingress_l3",
+                "craba_egress6_l3",
+                "craba_ingress6_l3",
+            )
         } else {
-            ("craba_egress_eth", "craba_ingress_eth")
+            (
+                "craba_egress_eth",
+                "craba_ingress_eth",
+                "craba_egress6_eth",
+                "craba_ingress6_eth",
+            )
         };
         let egress = load_attach(&mut bpf, egress_name, iface, TcAttachType::Egress)?;
         let ingress = load_attach(&mut bpf, ingress_name, iface, TcAttachType::Ingress)?;
+        let egress6 = match load_attach(&mut bpf, egress6, iface, TcAttachType::Egress) {
+            Ok(link) => Some(link),
+            Err(err) => {
+                eprintln!("craba: ipv6 egress {iface} off");
+                let _ = err;
+                None
+            }
+        };
+        let ingress6 = match load_attach(&mut bpf, ingress6, iface, TcAttachType::Ingress) {
+            Ok(link) => Some(link),
+            Err(err) => {
+                eprintln!("craba: ipv6 ingress {iface} off");
+                let _ = err;
+                None
+            }
+        };
         Ok(Self {
             bpf,
             _egress: egress,
             _ingress: ingress,
+            _egress6: egress6,
+            _ingress6: ingress6,
             dnat_keys: Vec::new(),
             dnat6_keys: Vec::new(),
             lpm_src: Vec::new(),
             lpm_nsrc: Vec::new(),
             lpm_ndst: Vec::new(),
+            lpm_src6: Vec::new(),
+            lpm_nsrc6: Vec::new(),
+            lpm_ndst6: Vec::new(),
         })
     }
 
@@ -158,10 +233,16 @@ impl Attached {
         l3_off: u32,
         gen: u32,
         extra_maps: &[PortMap],
+        extra_maps6: &[PortMap6],
+        hairpin: bool,
+        self_ip: Ipv4Addr,
     ) -> Result<()> {
         let mut flags = 0u32;
-        if spec.masquerade {
+        if spec.masquerade && !addr.is_unspecified() {
             flags |= F_MASQ;
+        }
+        if hairpin {
+            flags |= F_HAIRPIN;
         }
         if spec.masquerade6 && addr6.is_some() {
             flags |= F_MASQ6;
@@ -181,6 +262,15 @@ impl Attached {
         if !spec.nomask_to.is_empty() {
             flags |= F_NOMASK_TO;
         }
+        if !spec.masq_from6.is_empty() {
+            flags |= F_MASQ_FROM6;
+        }
+        if !spec.nomask_from6.is_empty() {
+            flags |= F_NOMASK_FROM6;
+        }
+        if !spec.nomask_to6.is_empty() {
+            flags |= F_NOMASK_TO6;
+        }
         let mut ext_ip6 = [0u32; 4];
         if let Some(ip6) = addr6 {
             ext_ip6 = ip6_words(ip6);
@@ -195,6 +285,7 @@ impl Attached {
             udp_sec: spec.udp_sec,
             syn_sec: spec.syn_sec,
             ext_ip6,
+            self_ip: raw_ip(self_ip),
         };
         let mut cfg_map = Array::<_, Cfg>::try_from(self.bpf.map_mut("cfg_map").context("cfg_map")?)?;
         cfg_map.set(0, cfg, 0).context("set cfg")?;
@@ -203,6 +294,9 @@ impl Attached {
         self.write_lpm("masq_src", &spec.masq_from)?;
         self.write_lpm("nomask_src", &spec.nomask_from)?;
         self.write_lpm("nomask_dst", &spec.nomask_to)?;
+        self.write_lpm6("masq_src6", &spec.masq_from6)?;
+        self.write_lpm6("nomask_src6", &spec.nomask_from6)?;
+        self.write_lpm6("nomask_dst6", &spec.nomask_to6)?;
 
         let mut maps = spec.maps.clone();
         for extra in extra_maps {
@@ -214,7 +308,16 @@ impl Attached {
             }
         }
         self.write_dnat(&maps)?;
-        self.write_dnat6(&spec.maps6)?;
+        let mut maps6 = spec.maps6.clone();
+        for extra in extra_maps6 {
+            if !maps6
+                .iter()
+                .any(|m| m.proto == extra.proto && m.ext_port == extra.ext_port)
+            {
+                maps6.push(extra.clone());
+            }
+        }
+        self.write_dnat6(&maps6)?;
         Ok(())
     }
 
@@ -299,20 +402,90 @@ impl Attached {
                 port: raw_port(map.ext_port),
                 pad2: 0,
             };
+            let mut from_net = [0u32; 4];
+            let mut from_mask = [0u32; 4];
+            let nfrom = map.allow_from.len().min(4) as u8;
+            for (i, cidr) in map.allow_from.iter().take(4).enumerate() {
+                from_net[i] = cidr.network;
+                from_mask[i] = cidr.mask;
+            }
             let val = DnatVal {
                 ip: raw_ip(map.internal_ip),
                 port: raw_port(map.internal_port),
+                nfrom,
                 pad: 0,
+                from_net,
+                from_mask,
             };
             dnat.insert(key, val, 0).context("insert dnat")?;
             next.push(key);
         }
+        let mut removed = Vec::new();
         for key in &self.dnat_keys {
             if !next.contains(key) {
+                removed.push(*key);
                 let _ = dnat.remove(key);
             }
         }
         self.dnat_keys = next;
+        drop(dnat);
+        if !removed.is_empty() {
+            self.purge_ct(&removed);
+        }
+        Ok(())
+    }
+
+    fn purge_ct(&mut self, removed: &[DnatKey]) {
+        let Ok(mut ct) = BpfHash::<_, CtKey, CtVal>::try_from(self.bpf.map_mut("ct_map").unwrap())
+        else {
+            return;
+        };
+        let mut dead = Vec::new();
+        for key in ct.keys() {
+            let Ok(key) = key else {
+                continue;
+            };
+            let Ok(val) = ct.get(&key, 0) else {
+                continue;
+            };
+            for rk in removed {
+                if key.proto == rk.proto
+                    && (key.dport == rk.port || (val.do_src != 0 && val.new_sport == rk.port))
+                {
+                    dead.push(key);
+                    break;
+                }
+            }
+        }
+        for key in dead {
+            let _ = ct.remove(&key);
+        }
+    }
+
+    fn write_lpm6(&mut self, name: &str, cidrs: &[Cidr6]) -> Result<()> {
+        let mut trie = LpmTrie::<_, [u8; 16], u32>::try_from(
+            self.bpf.map_mut(name).with_context(|| name.to_string())?,
+        )?;
+        let old = if name == "masq_src6" {
+            &mut self.lpm_src6
+        } else if name == "nomask_src6" {
+            &mut self.lpm_nsrc6
+        } else {
+            &mut self.lpm_ndst6
+        };
+        let mut next = Vec::new();
+        for cidr in cidrs {
+            let key = LpmKey::new(cidr.prefix, cidr.network);
+            trie.insert(&key, 1, 0)?;
+            next.push((cidr.prefix, cidr.network));
+        }
+        for (prefix, data) in old.iter() {
+            if !next.contains(&(*prefix, *data)) {
+                let key = LpmKey::new(*prefix, *data);
+                let _ = trie.remove(&key);
+            }
+        }
+        *old = next;
         Ok(())
     }
 
@@ -329,21 +502,65 @@ impl Attached {
                 pad2: 0,
             };
             let ip = ip6_words(map.internal_ip);
+            let mut from_net = [0u32; 16];
+            let mut from_mask = [0u32; 16];
+            let nfrom = map.allow_from.len().min(4) as u8;
+            for (i, cidr) in map.allow_from.iter().take(4).enumerate() {
+                let (net, mask) = cidr6_words(cidr);
+                from_net[i * 4..i * 4 + 4].copy_from_slice(&net);
+                from_mask[i * 4..i * 4 + 4].copy_from_slice(&mask);
+            }
             let val = Dnat6Val {
                 ip,
                 port: raw_port(map.internal_port),
+                nfrom,
                 pad: 0,
+                from_net,
+                from_mask,
             };
             dnat.insert(key, val, 0)?;
             next.push(key);
         }
+        let mut removed = Vec::new();
         for key in &self.dnat6_keys {
             if !next.contains(key) {
+                removed.push(*key);
                 let _ = dnat.remove(key);
             }
         }
         self.dnat6_keys = next;
+        drop(dnat);
+        if !removed.is_empty() {
+            self.purge_ct6(&removed);
+        }
         Ok(())
+    }
+
+    fn purge_ct6(&mut self, removed: &[DnatKey]) {
+        let Ok(mut ct) = BpfHash::<_, Ct6Key, Ct6Val>::try_from(self.bpf.map_mut("ct6_map").unwrap())
+        else {
+            return;
+        };
+        let mut dead = Vec::new();
+        for key in ct.keys() {
+            let Ok(key) = key else {
+                continue;
+            };
+            let Ok(val) = ct.get(&key, 0) else {
+                continue;
+            };
+            for rk in removed {
+                if key.proto == rk.proto
+                    && (key.dport == rk.port || (val.do_src != 0 && val.new_sport == rk.port))
+                {
+                    dead.push(key);
+                    break;
+                }
+            }
+        }
+        for key in dead {
+            let _ = ct.remove(&key);
+        }
     }
 
     pub fn gc(&mut self, now_ns: u64, spec: &IfaceSpec) -> Result<usize> {
@@ -375,7 +592,38 @@ impl Attached {
         for key in dead {
             let _ = ct.remove(&key);
         }
-        Ok(n)
+        let mut n6 = 0;
+        if let Ok(mut ct6) =
+            BpfHash::<_, Ct6Key, Ct6Val>::try_from(self.bpf.map_mut("ct6_map").context("ct6_map")?)
+        {
+            let mut dead6 = Vec::new();
+            for key in ct6.keys() {
+                let Ok(key) = key else {
+                    continue;
+                };
+                let Ok(val) = ct6.get(&key, 0) else {
+                    continue;
+                };
+                let limit = if key.proto == 6 {
+                    if val.flags & 1 != 0 {
+                        spec.syn_sec
+                    } else {
+                        spec.tcp_sec
+                    }
+                } else {
+                    spec.udp_sec
+                } as u64
+                    * 1_000_000_000;
+                if now_ns.saturating_sub(val.last_seen) > limit {
+                    dead6.push(key);
+                }
+            }
+            n6 = dead6.len();
+            for key in dead6 {
+                let _ = ct6.remove(&key);
+            }
+        }
+        Ok(n + n6)
     }
 
     pub fn stats(&self) -> Result<[u64; 8]> {
@@ -398,6 +646,17 @@ fn ip6_words(ip: Ipv6Addr) -> [u32; 4] {
         u32::from_ne_bytes(o[8..12].try_into().unwrap()),
         u32::from_ne_bytes(o[12..16].try_into().unwrap()),
     ]
+}
+
+fn cidr6_words(cidr: &Cidr6) -> ([u32; 4], [u32; 4]) {
+    let net = ip6_words(Ipv6Addr::from(cidr.network));
+    let mut mask = [0u8; 16];
+    let full = (cidr.prefix / 8) as usize;
+    mask[..full].fill(0xff);
+    if cidr.prefix % 8 != 0 {
+        mask[full] = 0xff << (8 - (cidr.prefix % 8));
+    }
+    (net, ip6_words(Ipv6Addr::from(mask)))
 }
 
 fn load_attach(

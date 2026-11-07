@@ -10,44 +10,39 @@ use crate::ipcmd::ip_out;
 pub struct LinkAddr {
     pub ifindex: u32,
     pub l3_off: u32,
-    pub addr: Ipv4Addr,
+    pub addr: Option<Ipv4Addr>,
     pub addr6: Option<Ipv6Addr>,
 }
 
 pub enum Presence {
     Missing,
-    NoAddr,
-    Ready(LinkAddr),
+    Present(LinkAddr),
 }
 
 pub fn inspect(name: &str) -> Result<Presence> {
-    let text = match ip_out(&["-j", "link", "show", "dev", name]) {
+    let addr_text = match ip_out(&["-j", "addr", "show", "dev", name]) {
         Ok(text) => text,
         Err(_) => return Ok(Presence::Missing),
     };
-    if text.trim().is_empty() {
+    if addr_text.trim().is_empty() {
         return Ok(Presence::Missing);
     }
-    let json: Value = serde_json::from_str(&text).context("ip link json")?;
-    let Some(ifindex) = json.get(0).and_then(|v| v.get("ifindex")).and_then(|v| v.as_u64()) else {
+    let addr_json: Value = serde_json::from_str(&addr_text).context("ip addr json")?;
+    let Some(dev) = addr_json.get(0) else {
         return Ok(Presence::Missing);
     };
-
+    let Some(ifindex) = dev.get("ifindex").and_then(|v| v.as_u64()) else {
+        return Ok(Presence::Missing);
+    };
     let type_path = format!("/sys/class/net/{name}/type");
     let type_text = fs::read_to_string(&type_path).with_context(|| format!("read {type_path}"))?;
     let l3_off = if type_text.trim() == "1" { 14 } else { 0 };
-
-    let addr_text = ip_out(&["-j", "addr", "show", "dev", name])?;
-    let addr_json: Value = serde_json::from_str(&addr_text).context("ip addr json")?;
-    match first_ipv4(addr_json.get(0)) {
-        Some(addr) => Ok(Presence::Ready(LinkAddr {
-            ifindex: ifindex as u32,
-            l3_off,
-            addr,
-            addr6: first_ipv6(addr_json.get(0)),
-        })),
-        None => Ok(Presence::NoAddr),
-    }
+    Ok(Presence::Present(LinkAddr {
+        ifindex: ifindex as u32,
+        l3_off,
+        addr: first_ipv4(Some(dev)),
+        addr6: first_ipv6(Some(dev)),
+    }))
 }
 
 fn first_ipv4(dev: Option<&Value>) -> Option<Ipv4Addr> {
@@ -66,6 +61,7 @@ fn first_ipv4(dev: Option<&Value>) -> Option<Ipv4Addr> {
 
 fn first_ipv6(dev: Option<&Value>) -> Option<Ipv6Addr> {
     let infos = dev?.get("addr_info")?.as_array()?;
+    let mut fallback = None;
     for info in infos {
         if info.get("family").and_then(|v| v.as_str()) != Some("inet6") {
             continue;
@@ -74,9 +70,16 @@ fn first_ipv6(dev: Option<&Value>) -> Option<Ipv6Addr> {
             continue;
         }
         let local = info.get("local").and_then(|v| v.as_str())?;
-        if let Ok(ip) = local.parse() {
-            return Some(ip);
+        let Ok(ip) = local.parse() else {
+            continue;
+        };
+        if info.get("temporary").and_then(|v| v.as_bool()) == Some(true) {
+            if fallback.is_none() {
+                fallback = Some(ip);
+            }
+            continue;
         }
+        return Some(ip);
     }
-    None
+    fallback
 }

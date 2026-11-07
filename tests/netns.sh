@@ -28,6 +28,7 @@ cleanup() {
     kill_tree "${HTTP_PID:-}"
     kill_tree "${UDP_PID:-}"
     kill_tree "${TUN_PID:-}"
+    kill_tree "${HOSTHTTP_PID:-}"
     if [[ "$status" -ne 0 && -f "${WORKDIR:-}/tun.err" ]]; then
         echo "---- tun.err ----"
         cat "$WORKDIR/tun.err"
@@ -101,7 +102,7 @@ CRABA_PID=$!
 
 wait_log() {
     local needle=$1
-    for _ in $(seq 1 50); do
+    for _ in $(seq 1 150); do
         if grep -q "$needle" "$LOG"; then
             return 0
         fi
@@ -205,7 +206,7 @@ PY
 CAP_PID=$!
 sleep 0.2
 ns klan python3 - <<'PY'
-import socket, struct, threading
+import socket, struct
 
 def csum(data):
     if len(data) % 2:
@@ -215,7 +216,9 @@ def csum(data):
     s = (s & 0xffff) + (s >> 16)
     return ~s & 0xffff
 
-def ping(src):
+got = [False, False]
+
+def ping(src, idx):
     ident = 0x4242
     body = struct.pack("!BBHHH", 8, 0, 0, ident, 1) + b"craba"
     body = body[:2] + csum(body).to_bytes(2, "big") + body[4:]
@@ -225,23 +228,28 @@ def ping(src):
     s.sendto(body, ("10.2.0.2", 0))
     try:
         s.recv(64)
+        got[idx] = True
     except Exception:
         pass
 
-threading.Thread(target=ping, args=("10.1.0.2",)).start()
-threading.Thread(target=ping, args=("10.1.0.3",)).start()
+# sequential so the second walk sees the first reverse CT
+ping("10.1.0.2", 0)
+ping("10.1.0.3", 1)
+open("/tmp/craba-icmp-got", "w").write(f"{int(got[0])} {int(got[1])}\n")
 PY
 wait "$CAP_PID" || true
 ids=$(cat /tmp/craba-icmp-ids 2>/dev/null || true)
 echo "captured $ids"
-# two SNATed echoes should not share an ident
 python3 - <<PY
 ids = "${ids}".split()
 assert len(ids) >= 2, ids
 assert ids[0] != ids[1], ids
 print("icmp ids unique")
+got = open("/tmp/craba-icmp-got").read().split()
+assert got == ["1", "1"], got
+print("icmp both replies")
 PY
-rm -f /tmp/craba-icmp-ids
+rm -f /tmp/craba-icmp-ids /tmp/craba-icmp-got
 
 echo "nomask_to leaves intranet source"
 ns kwan ip route replace 10.1.0.0/24 via 10.2.0.1
@@ -325,6 +333,354 @@ dst = "10.1.0.2:80"
 EOF
 mv "$DIR/r-wan.toml.tmp" "$DIR/r-wan.toml"
 wait_log "config r-wan addr=10.2.0.1 gen=1 maps=3"
+
+echo "ingress deny still reaches host port"
+cat > "$DIR/r-wan.toml.tmp" <<'EOF'
+[nat]
+masquerade = true
+
+[policy]
+egress = "allow"
+ingress = "deny"
+
+[[map]]
+proto = "tcp"
+ext = "8080"
+dst = "10.1.0.2:80"
+EOF
+mv "$DIR/r-wan.toml.tmp" "$DIR/r-wan.toml"
+sleep 0.6
+ns krt python3 -u - <<'PY' >"$WORKDIR/hosthttp.log" 2>&1 &
+from http.server import BaseHTTPRequestHandler, HTTPServer
+class H(BaseHTTPRequestHandler):
+    def do_GET(self):
+        self.send_response(200)
+        self.end_headers()
+        self.wfile.write(b"host-ok")
+HTTPServer(("10.2.0.1", 18000), H).serve_forever()
+PY
+HOSTHTTP_PID=$!
+for _ in $(seq 1 30); do
+    if ns kwan python3 -c 'import urllib.request; print(urllib.request.urlopen("http://10.2.0.1:18000/", timeout=1).read())' 2>/dev/null | grep -q host-ok; then
+        break
+    fi
+    sleep 0.1
+done
+ns kwan python3 -c 'import urllib.request; print(urllib.request.urlopen("http://10.2.0.1:18000/", timeout=2).read().decode())' | grep -q host-ok
+kill_tree "$HOSTHTTP_PID"
+HOSTHTTP_PID=
+
+echo "ipv6 masquerade"
+ns krt sysctl -qw net.ipv6.conf.all.forwarding=1
+ns krt sysctl -qw net.ipv6.conf.r-lan.forwarding=1
+ns krt sysctl -qw net.ipv6.conf.r-wan.forwarding=1
+ns krt ip addr add fd00:1::1/64 dev r-lan nodad
+ns krt ip addr add fd00:2::1/64 dev r-wan nodad
+ns klan ip addr add fd00:1::2/64 dev l-eth nodad
+ns klan ip -6 route replace default via fd00:1::1
+ns kwan ip addr add fd00:2::2/64 dev w-eth nodad
+ns kwan ip -6 route replace fd00:1::/64 via fd00:2::1
+cat > "$DIR/r-wan.toml.tmp" <<'EOF'
+[nat]
+masquerade = true
+masquerade6 = true
+
+[[map]]
+proto = "tcp"
+ext = "8080"
+dst = "10.1.0.2:80"
+EOF
+mv "$DIR/r-wan.toml.tmp" "$DIR/r-wan.toml"
+sleep 0.6
+ns klan ping -6 -c 1 -W 2 -I fd00:1::2 fd00:2::2
+
+echo "ipv6 ingress deny still reaches second addr"
+ns krt ip addr add fd00:2::9/64 dev r-wan nodad
+cat > "$DIR/r-wan.toml.tmp" <<'EOF'
+[nat]
+masquerade = true
+masquerade6 = true
+
+[policy]
+egress = "allow"
+ingress = "deny"
+
+[[map]]
+proto = "tcp"
+ext = "8080"
+dst = "10.1.0.2:80"
+EOF
+mv "$DIR/r-wan.toml.tmp" "$DIR/r-wan.toml"
+sleep 0.6
+ns kwan ping -6 -c 1 -W 2 -I fd00:2::2 fd00:2::9
+
+echo "hairpin via redirect_from"
+cat > "$DIR/r-wan.toml.tmp" <<'EOF'
+[nat]
+masquerade = true
+redirect_from = ["r-lan"]
+
+[[map]]
+proto = "tcp"
+ext = "8080"
+dst = "10.1.0.2:80"
+EOF
+mv "$DIR/r-wan.toml.tmp" "$DIR/r-wan.toml"
+wait_log "attached r-lan redirect-for r-wan"
+wait_log "config r-lan redirect-for r-wan"
+ns klan python3 -c 'import urllib.request; print(urllib.request.urlopen("http://10.2.0.1:8080/", timeout=3).status)' | grep -q 200
+
+echo "status lists attached exit"
+python3 - <<PY
+import socket
+s = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+s.connect("$DIR/craba.sock")
+s.sendall(b"STATUS\n")
+out = s.recv(4096).decode()
+print(out)
+assert "r-wan addr=10.2.0.1" in out, out
+assert "tcp 8080 -> 10.1.0.2:80" in out, out
+assert "redirect=r-lan" in out, out
+PY
+
+echo "ipv6 dest-opt still masquerades"
+cat > "$DIR/r-wan.toml.tmp" <<'EOF'
+[nat]
+masquerade = true
+masquerade6 = true
+redirect_from = ["r-lan"]
+
+[[map]]
+proto = "tcp"
+ext = "8080"
+dst = "10.1.0.2:80"
+EOF
+mv "$DIR/r-wan.toml.tmp" "$DIR/r-wan.toml"
+sleep 0.6
+LMAC=$(ns klan cat /sys/class/net/l-eth/address)
+RMAC=$(ns krt cat /sys/class/net/r-lan/address)
+ns krt python3 - <<'PY' &
+import ipaddress, socket, time
+s = socket.socket(socket.AF_PACKET, socket.SOCK_RAW, socket.ntohs(3))
+s.bind(("r-wan", 0))
+s.settimeout(3)
+open("/tmp/craba-hbh", "w").write("miss")
+try:
+    end = time.time() + 2.5
+    while time.time() < end:
+        data = s.recv(256)
+        if len(data) < 14 + 40 or data[12:14] != b"\x86\xdd":
+            continue
+        src_ip = ipaddress.IPv6Address(data[22:38])
+        if src_ip in ipaddress.IPv6Network("fd00:2::/64"):
+            open("/tmp/craba-hbh", "w").write("ok")
+            break
+except Exception:
+    pass
+PY
+HBH_PID=$!
+sleep 0.2
+ns klan python3 - <<PY
+import socket, struct
+ident = 0x4243
+body = struct.pack("!BBHHH", 128, 0, 0, ident, 1) + b"craba6"
+def csum(data):
+    if len(data) % 2:
+        data += b"\x00"
+    s = sum(int.from_bytes(data[i:i+2], "big") for i in range(0, len(data), 2))
+    s = (s & 0xffff) + (s >> 16)
+    s = (s & 0xffff) + (s >> 16)
+    return ~s & 0xffff
+src = socket.inet_pton(socket.AF_INET6, "fd00:1::2")
+dst = socket.inet_pton(socket.AF_INET6, "fd00:2::2")
+# Destination Options (60): intermediate routers skip them; parse6 still walks.
+hbh = bytes([58, 0, 1, 4, 0, 0, 0, 0])
+plen = len(hbh) + len(body)
+pseudo = src + dst + struct.pack("!I3xB", len(body), 58)
+ck = csum(pseudo + body)
+body = body[:2] + ck.to_bytes(2, "big") + body[4:]
+ip6 = bytes([0x60, 0, 0, 0]) + struct.pack("!HBB", plen, 60, 64) + src + dst
+smac = bytes.fromhex("${LMAC}".replace(":", ""))
+dmac = bytes.fromhex("${RMAC}".replace(":", ""))
+frame = dmac + smac + b"\x86\xdd" + ip6 + hbh + body
+s = socket.socket(socket.AF_PACKET, socket.SOCK_RAW, socket.ntohs(3))
+s.bind(("l-eth", 0))
+n = s.send(frame)
+print("sent", n)
+PY
+wait "$HBH_PID" || true
+test "$(cat /tmp/craba-hbh 2>/dev/null)" = ok
+rm -f /tmp/craba-hbh
+ns klan ping -6 -c 1 -W 2 -I fd00:1::2 fd00:2::2
+
+echo "ipv6 non-zero iid ping"
+ns klan ip addr add fd00:1::abcd/64 dev l-eth nodad
+ns klan ping -6 -c 1 -W 2 -I fd00:1::abcd fd00:2::2
+
+echo "icmp dest-unreach inner source is snat"
+ns krt python3 - <<'PY' &
+import socket, time
+s = socket.socket(socket.AF_PACKET, socket.SOCK_RAW, socket.ntohs(3))
+s.bind(("r-wan", 0))
+s.settimeout(3)
+leak = False
+saw = False
+try:
+    end = time.time() + 2.5
+    while time.time() < end:
+        data = s.recv(256)
+        if len(data) < 14 + 20 + 8 + 20:
+            continue
+        if data[12:14] != b"\x08\x00":
+            continue
+        if data[23] != 1:
+            continue
+        saw = True
+        inner = data[14 + 20 + 8:]
+        if len(inner) >= 16 and inner[12:16] == bytes([10, 1, 0, 2]):
+            leak = True
+            break
+except Exception:
+    pass
+open("/tmp/craba-icmp-err", "w").write("leak" if leak else ("ok" if saw else "none"))
+PY
+ERR_PID=$!
+sleep 0.2
+ns klan python3 -c 'import socket;u=socket.socket(socket.AF_INET,socket.SOCK_DGRAM);u.sendto(b"x",("10.2.0.2",1))'
+wait "$ERR_PID" || true
+got=$(cat /tmp/craba-icmp-err 2>/dev/null || echo none)
+echo "icmp-err $got"
+test "$got" = ok
+rm -f /tmp/craba-icmp-err
+
+echo "egress deny drops icmp error"
+cat > "$DIR/r-wan.toml.tmp" <<'EOF'
+[nat]
+masquerade = true
+masquerade6 = true
+
+[policy]
+egress = "deny"
+ingress = "allow"
+
+[[map]]
+proto = "tcp"
+ext = "8080"
+dst = "10.1.0.2:80"
+EOF
+mv "$DIR/r-wan.toml.tmp" "$DIR/r-wan.toml"
+sleep 0.6
+if ns klan python3 -c 'import socket;u=socket.socket(socket.AF_INET,socket.SOCK_DGRAM);u.settimeout(1);u.sendto(b"x",("10.2.0.2",1));u.recv(64)' 2>/dev/null; then
+    echo "icmp error leaked under egress deny"
+    exit 1
+fi
+
+echo "map delete purges conntrack"
+cat > "$DIR/r-wan.toml.tmp" <<'EOF'
+[nat]
+masquerade = true
+masquerade6 = true
+
+[[map]]
+proto = "udp"
+ext = "9001"
+dst = "10.1.0.2:9001"
+EOF
+mv "$DIR/r-wan.toml.tmp" "$DIR/r-wan.toml"
+sleep 1
+rm -f /tmp/craba-udp2
+ns klan python3 -u - <<'PY' >"$WORKDIR/udp9001.log" 2>&1 &
+import socket
+s = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+s.bind(("10.1.0.2", 9001))
+s.settimeout(6)
+open("/tmp/craba-udp2", "w").write("none")
+try:
+    data, addr = s.recvfrom(64)
+    s.sendto(b"one:" + data, addr)
+    s.settimeout(2)
+    s.recvfrom(64)
+    open("/tmp/craba-udp2", "w").write("got2")
+except Exception:
+    pass
+PY
+UDP2_PID=$!
+sleep 0.3
+got=$(ns kwan python3 -c 'import socket;s=socket.socket(socket.AF_INET,socket.SOCK_DGRAM);s.settimeout(3);s.sendto(b"a",("10.2.0.1",9001));print(s.recv(64).decode())')
+echo "udp1 $got"
+echo "$got" | grep -q one:
+cat > "$DIR/r-wan.toml.tmp" <<'EOF'
+[nat]
+masquerade = true
+masquerade6 = true
+EOF
+mv "$DIR/r-wan.toml.tmp" "$DIR/r-wan.toml"
+sleep 1
+ns kwan python3 -c 'import socket;s=socket.socket(socket.AF_INET,socket.SOCK_DGRAM);s.settimeout(1);s.sendto(b"b",("10.2.0.1",9001));
+import sys
+try:
+    print("udp2", s.recv(64))
+    sys.exit("still mapped")
+except socket.timeout:
+    print("udp2 timeout")'
+wait "$UDP2_PID" || true
+echo "klan-second $(cat /tmp/craba-udp2 2>/dev/null)"
+test "$(cat /tmp/craba-udp2 2>/dev/null)" = none
+rm -f /tmp/craba-udp2
+kill_tree "${UDP2_PID:-}" || true
+
+echo "configure failure retries next round"
+python3 - <<PY
+cidrs = ", ".join(f'"10.200.{i // 256}.{i % 256}/32"' for i in range(65))
+open("$DIR/r-wan.toml.tmp", "w").write(f"""
+[nat]
+masquerade = true
+nomask_to = [{cidrs}]
+""")
+PY
+mv "$DIR/r-wan.toml.tmp" "$DIR/r-wan.toml"
+wait_log "config r-wan:"
+cat > "$DIR/r-wan.toml.tmp" <<'EOF'
+[nat]
+masquerade = true
+masquerade6 = true
+EOF
+mv "$DIR/r-wan.toml.tmp" "$DIR/r-wan.toml"
+sleep 0.8
+ns klan ping -c 1 -W 2 10.2.0.2
+
+echo "v6 address later enables masquerade6"
+ns krt ip addr del fd00:2::1/64 dev r-wan 2>/dev/null || true
+ns krt ip addr del fd00:2::9/64 dev r-wan 2>/dev/null || true
+sleep 0.8
+if ns klan ping -6 -c 1 -W 1 -I fd00:1::2 fd00:2::2; then
+    echo "ping6 succeeded without wan ipv6"
+    exit 1
+fi
+ns krt ip addr add fd00:2::1/64 dev r-wan nodad
+sleep 0.8
+ns klan ping -6 -c 1 -W 2 -I fd00:1::2 fd00:2::2
+
+echo "pure v6 exit attaches"
+ip link add r-pure type veth peer name p-eth
+ip link set r-pure netns krt
+ip link set p-eth netns kwan
+ns krt sysctl -qw net.ipv6.conf.r-pure.forwarding=1
+ns krt ip addr add fd00:9::1/64 dev r-pure nodad
+ns krt ip link set r-pure up
+ns kwan ip addr add fd00:9::2/64 dev p-eth nodad
+ns kwan ip link set p-eth up
+ns kwan ip -6 route replace fd00:1::/64 via fd00:9::1
+ns krt ip -6 route replace fd00:9::/64 dev r-pure
+ns klan ip -6 route replace fd00:9::/64 via fd00:1::1
+cat > "$DIR/r-pure.toml.tmp" <<'EOF'
+[nat]
+masquerade = false
+masquerade6 = true
+EOF
+mv "$DIR/r-pure.toml.tmp" "$DIR/r-pure.toml"
+wait_log "attached r-pure addr=0.0.0.0"
+ns klan ping -6 -c 1 -W 2 -I fd00:1::2 fd00:9::2
 
 echo "l3 tun masquerade"
 ns krt python3 "$ROOT/tests/tun_peer.py" k-tun 10.9.0.1 10.9.0.2 >"$WORKDIR/tun.log" 2>"$WORKDIR/tun.err" &

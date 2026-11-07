@@ -1,6 +1,8 @@
+use std::collections::HashSet;
 use std::fs;
 use std::net::{Ipv4Addr, Ipv6Addr};
 use std::path::Path;
+use std::sync::{Mutex, OnceLock};
 
 use anyhow::{bail, Context, Result};
 use serde::Deserialize;
@@ -8,6 +10,7 @@ use serde::Deserialize;
 pub const RULE_PREF_BASE: u32 = 20000;
 pub const RULE_PREF_END: u32 = 20999;
 pub const DEFAULT_DIR: &str = "/etc/craba";
+pub const BOOK_FILE: &str = "config.toml";
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct PortMap {
@@ -15,6 +18,7 @@ pub struct PortMap {
     pub ext_port: u16,
     pub internal_ip: Ipv4Addr,
     pub internal_port: u16,
+    pub allow_from: Vec<Cidr4>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord)]
@@ -39,6 +43,12 @@ pub struct Cidr4 {
     pub prefix: u32,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Cidr6 {
+    pub network: [u8; 16],
+    pub prefix: u32,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct CompiledFilter {
     pub from: u32,
@@ -60,6 +70,7 @@ pub struct PortMap6 {
     pub ext_port: u16,
     pub internal_ip: Ipv6Addr,
     pub internal_port: u16,
+    pub allow_from: Vec<Cidr6>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -72,6 +83,10 @@ pub struct IfaceSpec {
     pub masq_from: Vec<Cidr4>,
     pub nomask_from: Vec<Cidr4>,
     pub nomask_to: Vec<Cidr4>,
+    pub masq_from6: Vec<Cidr6>,
+    pub nomask_from6: Vec<Cidr6>,
+    pub nomask_to6: Vec<Cidr6>,
+    pub redirect_from: Vec<String>,
     pub maps: Vec<PortMap>,
     pub maps6: Vec<PortMap6>,
     pub policy_egress_deny: bool,
@@ -167,18 +182,43 @@ pub enum L3Mode {
 #[serde(default, deny_unknown_fields)]
 struct NatConfig {
     masquerade: bool,
+    #[serde(default)]
+    masquerade6: bool,
     masq_from: Vec<String>,
     nomask_from: Vec<String>,
     nomask_to: Vec<String>,
+    #[serde(default = "default_tcp_sec")]
+    tcp_sec: u32,
+    #[serde(default = "default_udp_sec")]
+    udp_sec: u32,
+    #[serde(default = "default_syn_sec")]
+    syn_sec: u32,
+    #[serde(default)]
+    redirect_from: Vec<String>,
+}
+
+fn default_tcp_sec() -> u32 {
+    600
+}
+fn default_udp_sec() -> u32 {
+    300
+}
+fn default_syn_sec() -> u32 {
+    6
 }
 
 impl Default for NatConfig {
     fn default() -> Self {
         Self {
             masquerade: true,
+            masquerade6: false,
             masq_from: Vec::new(),
             nomask_from: Vec::new(),
             nomask_to: Vec::new(),
+            tcp_sec: 600,
+            udp_sec: 300,
+            syn_sec: 6,
+            redirect_from: Vec::new(),
         }
     }
 }
@@ -189,6 +229,8 @@ struct PortMapFile {
     proto: MapProto,
     ext: String,
     dst: String,
+    #[serde(default)]
+    allow_from: Vec<String>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -198,6 +240,8 @@ struct PortMap6File {
     ext: String,
     dst: String,
     dport: String,
+    #[serde(default)]
+    allow_from: Vec<String>,
 }
 
 #[derive(Debug, Clone, Copy, Deserialize, PartialEq, Eq)]
@@ -296,7 +340,21 @@ struct RouteFile {
     pref: Option<u32>,
 }
 
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct BookFile {
+    #[serde(default = "default_version")]
+    version: u32,
+    #[serde(default, rename = "iface")]
+    ifaces: Vec<toml::Value>,
+}
+
 pub fn load_dir(dir: &Path) -> Result<Vec<IfaceSpec>> {
+    let book = dir.join(BOOK_FILE);
+    if book.is_file() {
+        warn_ignored_sidecar_toml(dir);
+        return load_book(&book);
+    }
     let entries = fs::read_dir(dir).with_context(|| format!("read {}", dir.display()))?;
     let mut specs = Vec::new();
     for entry in entries {
@@ -320,13 +378,98 @@ pub fn load_dir(dir: &Path) -> Result<Vec<IfaceSpec>> {
         if name.ends_with(".bak") || name.ends_with(".tmp") {
             continue;
         }
+        warn_old_file(name, dir);
+    }
+    specs.sort_by(|a, b| a.name.cmp(&b.name));
+    Ok(specs)
+}
+
+fn load_book(path: &Path) -> Result<Vec<IfaceSpec>> {
+    let text = fs::read_to_string(path).with_context(|| format!("read {}", path.display()))?;
+    parse_book(&text)
+}
+
+pub fn parse_book(text: &str) -> Result<Vec<IfaceSpec>> {
+    let book: BookFile = if text.trim().is_empty() {
+        BookFile {
+            version: 1,
+            ifaces: Vec::new(),
+        }
+    } else {
+        toml::from_str(text).context("parse config.toml")?
+    };
+    if book.version != 1 {
+        bail!("version {} is not 1", book.version);
+    }
+    let mut specs = Vec::new();
+    let mut seen = HashSet::new();
+    for (idx, value) in book.ifaces.into_iter().enumerate() {
+        match compile_book_iface(value, &mut seen) {
+            Ok(spec) => specs.push(spec),
+            Err(err) => eprintln!("craba: skip iface[{idx}]: {err:#}"),
+        }
+    }
+    specs.sort_by(|a, b| a.name.cmp(&b.name));
+    Ok(specs)
+}
+
+fn compile_book_iface(value: toml::Value, seen: &mut HashSet<String>) -> Result<IfaceSpec> {
+    let mut table = match value {
+        toml::Value::Table(table) => table,
+        _ => bail!("[[iface]] must be a table"),
+    };
+    let name = match table.remove("name") {
+        Some(toml::Value::String(name)) => name,
+        Some(_) => bail!("[[iface]] name must be a string"),
+        None => bail!("[[iface]] needs name"),
+    };
+    check_iface_name(&name)?;
+    if !seen.insert(name.clone()) {
+        bail!("duplicate interface {name}");
+    }
+    let cfg: IfaceConfig = toml::Value::Table(table)
+        .try_into()
+        .with_context(|| format!("parse {name}"))?;
+    compile_config(&name, cfg)
+}
+
+fn warn_ignored_sidecar_toml(dir: &Path) {
+    let Ok(entries) = fs::read_dir(dir) else {
+        return;
+    };
+    let mut extras = Vec::new();
+    for entry in entries.flatten() {
+        let name = entry.file_name();
+        let Some(name) = name.to_str() else {
+            continue;
+        };
+        if name != BOOK_FILE && name.ends_with(".toml") && !name.starts_with('.') {
+            extras.push(name.to_string());
+        }
+    }
+    if extras.is_empty() {
+        return;
+    }
+    extras.sort();
+    static WARNED: OnceLock<Mutex<HashSet<String>>> = OnceLock::new();
+    let key = format!("{}:{}", dir.display(), extras.join(","));
+    let warned = WARNED.get_or_init(|| Mutex::new(HashSet::new()));
+    let mut set = warned.lock().unwrap();
+    if set.insert(key) {
+        eprintln!("craba: using {BOOK_FILE}, ignoring {}", extras.join(", "));
+    }
+}
+
+fn warn_old_file(name: &str, dir: &Path) {
+    static WARNED: OnceLock<Mutex<HashSet<String>>> = OnceLock::new();
+    let warned = WARNED.get_or_init(|| Mutex::new(HashSet::new()));
+    let mut set = warned.lock().unwrap();
+    if set.insert(name.to_string()) {
         eprintln!(
             "craba: skip {name}: old line file, run `craba migrate {}`",
             dir.display()
         );
     }
-    specs.sort_by(|a, b| a.name.cmp(&b.name));
-    Ok(specs)
 }
 
 fn load_toml_file(iface: &str, path: &Path) -> Result<IfaceSpec> {
@@ -353,10 +496,14 @@ fn compile_config(name: &str, cfg: IfaceConfig) -> Result<IfaceSpec> {
         addr: cfg.addr,
         l3: cfg.l3,
         masquerade: cfg.nat.masquerade,
-        masquerade6: cfg.nat.masquerade,
+        masquerade6: cfg.nat.masquerade6,
         masq_from: Vec::new(),
         nomask_from: Vec::new(),
         nomask_to: Vec::new(),
+        masq_from6: Vec::new(),
+        nomask_from6: Vec::new(),
+        nomask_to6: Vec::new(),
+        redirect_from: cfg.nat.redirect_from.clone(),
         maps: Vec::new(),
         maps6: Vec::new(),
         policy_egress_deny: matches!(cfg.policy.egress, Action::Deny),
@@ -364,19 +511,13 @@ fn compile_config(name: &str, cfg: IfaceConfig) -> Result<IfaceSpec> {
         filters: Vec::new(),
         rules: Vec::new(),
         routes: Vec::new(),
-        tcp_sec: 600,
-        udp_sec: 300,
-        syn_sec: 6,
+        tcp_sec: if cfg.nat.tcp_sec == 0 { 600 } else { cfg.nat.tcp_sec },
+        udp_sec: if cfg.nat.udp_sec == 0 { 300 } else { cfg.nat.udp_sec },
+        syn_sec: if cfg.nat.syn_sec == 0 { 6 } else { cfg.nat.syn_sec },
     };
-    for cidr in &cfg.nat.masq_from {
-        spec.masq_from.push(compile_cidr4(cidr)?);
-    }
-    for cidr in &cfg.nat.nomask_from {
-        spec.nomask_from.push(compile_cidr4(cidr)?);
-    }
-    for cidr in &cfg.nat.nomask_to {
-        spec.nomask_to.push(compile_cidr4(cidr)?);
-    }
+    split_cidrs(&cfg.nat.masq_from, &mut spec.masq_from, &mut spec.masq_from6)?;
+    split_cidrs(&cfg.nat.nomask_from, &mut spec.nomask_from, &mut spec.nomask_from6)?;
+    split_cidrs(&cfg.nat.nomask_to, &mut spec.nomask_to, &mut spec.nomask_to6)?;
     for filter in &cfg.filters {
         spec.filters.extend(compile_filter(filter)?);
         if spec.filters.len() > 64 {
@@ -406,11 +547,19 @@ fn compile_config(name: &str, cfg: IfaceConfig) -> Result<IfaceSpec> {
             {
                 bail!("duplicate map {}/{ext_port}", map.proto.name());
             }
+            let mut allow_from = Vec::new();
+            for cidr in &map.allow_from {
+                allow_from.push(compile_cidr4(cidr)?);
+            }
+            if allow_from.len() > 4 {
+                bail!("map allow_from supports at most 4 prefixes");
+            }
             spec.maps.push(PortMap {
                 proto,
                 ext_port,
                 internal_ip: ip,
                 internal_port: int_start + offset,
+                allow_from,
             });
         }
     }
@@ -424,12 +573,20 @@ fn compile_config(name: &str, cfg: IfaceConfig) -> Result<IfaceSpec> {
             bail!("map6 port ranges have different lengths");
         }
         let proto = map.proto.number();
+        let mut allow_from = Vec::new();
+        for cidr in &map.allow_from {
+            allow_from.push(compile_cidr6(cidr)?);
+        }
+        if allow_from.len() > 4 {
+            bail!("map6 allow_from supports at most 4 prefixes");
+        }
         for offset in 0..ext_len as u16 {
             spec.maps6.push(PortMap6 {
                 proto,
                 ext_port: ext_start + offset,
                 internal_ip: ip,
                 internal_port: int_start + offset,
+                allow_from: allow_from.clone(),
             });
         }
     }
@@ -453,6 +610,44 @@ fn compile_config(name: &str, cfg: IfaceConfig) -> Result<IfaceSpec> {
     spec.rules.sort();
     spec.routes.sort();
     Ok(spec)
+}
+
+fn split_cidrs(items: &[String], v4: &mut Vec<Cidr4>, v6: &mut Vec<Cidr6>) -> Result<()> {
+    for cidr in items {
+        if cidr.contains(':') {
+            v6.push(compile_cidr6(cidr)?);
+        } else {
+            v4.push(compile_cidr4(cidr)?);
+        }
+    }
+    Ok(())
+}
+
+fn compile_cidr6(text: &str) -> Result<Cidr6> {
+    let (addr, prefix) = text.split_once('/').context("cidr6 needs /prefix")?;
+    let addr: Ipv6Addr = addr.parse().context("cidr6 address")?;
+    let prefix: u32 = prefix.parse().context("cidr6 prefix")?;
+    if prefix > 128 {
+        bail!("prefix {prefix} is larger than 128");
+    }
+    let bytes = addr.octets();
+    let full = prefix / 8;
+    let rem = prefix % 8;
+    for i in (full as usize + if rem > 0 { 1 } else { 0 })..16 {
+        if bytes[i] != 0 {
+            bail!("cidr {text} has host bits set");
+        }
+    }
+    if rem > 0 {
+        let mask = !0u8 << (8 - rem);
+        if bytes[full as usize] & !mask != 0 {
+            bail!("cidr {text} has host bits set");
+        }
+    }
+    Ok(Cidr6 {
+        network: bytes,
+        prefix,
+    })
 }
 
 fn compile_cidr4(text: &str) -> Result<Cidr4> {
@@ -552,6 +747,11 @@ pub fn migrate_dir(dir: &Path) -> Result<usize> {
             eprintln!("craba: skip {name}: {} already exists", toml_path.display());
             continue;
         }
+        if dir.join(BOOK_FILE).is_file() {
+            eprintln!(
+                "craba: {BOOK_FILE} exists; copy {name} into [[iface]] or the new file will be ignored"
+            );
+        }
         let body = spec_to_toml(&spec);
         fs::write(&toml_path, body).with_context(|| format!("write {}", toml_path.display()))?;
         let bak = dir.join(format!("{name}.bak"));
@@ -568,18 +768,19 @@ pub fn migrate_dir(dir: &Path) -> Result<usize> {
 
 fn spec_to_toml(spec: &IfaceSpec) -> String {
     let mut out = String::from("addr = \"auto\"\nl3 = \"auto\"\n");
-    for map in &spec.maps {
-        let proto = if map.proto == 6 { "tcp" } else { "udp" };
+    if spec.masquerade6 {
+        out.push_str("\n[nat]\nmasquerade6 = true\n");
+    }
+    for (ext, dst, proto, ip) in coalesce_maps(&spec.maps) {
         out.push_str(&format!(
-            "\n[[map]]\nproto = \"{proto}\"\next = \"{}\"\ndst = \"{}:{}\"\n",
-            map.ext_port, map.internal_ip, map.internal_port
+            "\n[[map]]\nproto = \"{proto}\"\next = \"{ext}\"\ndst = \"{ip}:{dst}\"\n"
         ));
     }
     for rule in &spec.rules {
-        out.push_str(&format!(
-            "\n[[rule]]\nfrom = \"{}\"\ntable = {}\n",
-            rule.cidr, rule.table
-        ));
+        out.push_str(&format!("\n[[rule]]\nfrom = \"{}\"\ntable = {}\n", rule.cidr, rule.table));
+        if let Some(pref) = rule.pref {
+            out.push_str(&format!("pref = {pref}\n"));
+        }
     }
     for route in &spec.routes {
         out.push_str(&format!("\n[[route]]\ndst = \"{}\"\n", route.cidr));
@@ -591,16 +792,59 @@ fn spec_to_toml(spec: &IfaceSpec) -> String {
     out
 }
 
+fn coalesce_maps(maps: &[PortMap]) -> Vec<(String, String, &'static str, Ipv4Addr)> {
+    let mut items: Vec<&PortMap> = maps.iter().collect();
+    items.sort_by_key(|m| (m.proto, m.internal_ip, m.ext_port, m.internal_port));
+    let mut out = Vec::new();
+    let mut i = 0;
+    while i < items.len() {
+        let first = items[i];
+        let proto = if first.proto == 6 { "tcp" } else { "udp" };
+        let mut j = i + 1;
+        while j < items.len() {
+            let prev = items[j - 1];
+            let cur = items[j];
+            if cur.proto == first.proto
+                && cur.internal_ip == first.internal_ip
+                && matches!(prev.ext_port.checked_add(1), Some(n) if cur.ext_port == n)
+                && matches!(prev.internal_port.checked_add(1), Some(n) if cur.internal_port == n)
+            {
+                j += 1;
+            } else {
+                break;
+            }
+        }
+        let last = items[j - 1];
+        let ext = if first.ext_port == last.ext_port {
+            first.ext_port.to_string()
+        } else {
+            format!("{}-{}", first.ext_port, last.ext_port)
+        };
+        let dst = if first.internal_port == last.internal_port {
+            first.internal_port.to_string()
+        } else {
+            format!("{}-{}", first.internal_port, last.internal_port)
+        };
+        out.push((ext, dst, proto, first.internal_ip));
+        i = j;
+    }
+    out
+}
+
 fn parse_legacy(name: &str, text: &str) -> Result<IfaceSpec> {
     let mut spec = IfaceSpec {
         name: name.to_string(),
         addr: AddrMode::Auto,
         l3: L3Mode::Auto,
         masquerade: true,
-        masquerade6: true,
+        masquerade6: false,
         masq_from: Vec::new(),
         nomask_from: Vec::new(),
         nomask_to: Vec::new(),
+        masq_from6: Vec::new(),
+        nomask_from6: Vec::new(),
+        nomask_to6: Vec::new(),
+        redirect_from: Vec::new(),
         maps: Vec::new(),
         maps6: Vec::new(),
         policy_egress_deny: false,
@@ -649,6 +893,7 @@ fn parse_legacy_line(spec: &mut IfaceSpec, line: &str) -> Result<()> {
                 ext_port,
                 internal_ip,
                 internal_port,
+                allow_from: Vec::new(),
             });
         }
         ["from", cidr, "table", table] => {
@@ -931,5 +1176,201 @@ dport = ["80", "443"]
         assert!(spec.policy_egress_deny);
         assert_eq!(spec.filters.len(), 2);
         assert_eq!(spec.filters[1].dport0, 443);
+    }
+
+    #[test]
+    fn masquerade6_defaults_off_and_allow_from() {
+        let spec = parse_toml("eth0", "").unwrap();
+        assert!(spec.masquerade);
+        assert!(!spec.masquerade6);
+        let spec = parse_toml(
+            "eth0",
+            r#"
+[nat]
+masquerade6 = true
+tcp_sec = 120
+
+[[map]]
+proto = "tcp"
+ext = "8080"
+dst = "10.1.0.2:80"
+allow_from = ["192.168.5.0/24"]
+"#,
+        )
+        .unwrap();
+        assert!(spec.masquerade6);
+        assert_eq!(spec.tcp_sec, 120);
+        assert_eq!(spec.maps[0].allow_from.len(), 1);
+        let spec = parse_toml(
+            "eth0",
+            r#"
+[[map6]]
+proto = "tcp"
+ext = "8080"
+dst = "fd00:1::2"
+dport = "80"
+allow_from = ["fd00:2::/64"]
+"#,
+        )
+        .unwrap();
+        assert_eq!(spec.maps6.len(), 1);
+        assert_eq!(spec.maps6[0].allow_from.len(), 1);
+        assert_eq!(spec.maps6[0].allow_from[0].prefix, 64);
+    }
+
+    #[test]
+    fn migrate_coalesces_port_ranges() {
+        let dir = std::env::temp_dir().join(format!("craba-mig-range-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        fs::write(
+            dir.join("eth0"),
+            "map tcp 8000 10.1.0.2 80\nmap tcp 8001 10.1.0.2 81\nmap tcp 8002 10.1.0.2 82\n",
+        )
+        .unwrap();
+        migrate_dir(&dir).unwrap();
+        let text = fs::read_to_string(dir.join("eth0.toml")).unwrap();
+        fs::remove_dir_all(&dir).unwrap();
+        assert!(text.contains("ext = \"8000-8002\""), "{text}");
+        assert!(text.contains("dst = \"10.1.0.2:80-82\""), "{text}");
+    }
+
+    #[test]
+    fn coalesce_does_not_overflow_last_port() {
+        let maps = vec![
+            PortMap {
+                proto: 6,
+                ext_port: 65534,
+                internal_ip: "10.1.0.2".parse().unwrap(),
+                internal_port: 65534,
+                allow_from: Vec::new(),
+            },
+            PortMap {
+                proto: 6,
+                ext_port: 65535,
+                internal_ip: "10.1.0.2".parse().unwrap(),
+                internal_port: 65535,
+                allow_from: Vec::new(),
+            },
+        ];
+        let out = coalesce_maps(&maps);
+        assert_eq!(out.len(), 1);
+        assert_eq!(out[0].0, "65534-65535");
+    }
+
+    const BOOK: &str = r#"
+version = 1
+
+[[iface]]
+name = "enp2s0"
+
+[iface.nat]
+masquerade = true
+redirect_from = ["br-svc"]
+
+[[iface.map]]
+proto = "tcp"
+ext = "8080"
+dst = "10.10.10.20:80"
+
+[[iface]]
+name = "wg0"
+
+[iface.nat]
+masquerade = false
+
+[iface.policy]
+egress = "deny"
+"#;
+
+    #[test]
+    fn parse_book_declares_ifaces_and_per_nic_policy() {
+        let specs = parse_book(BOOK).unwrap();
+        assert_eq!(specs.len(), 2);
+        assert_eq!(specs[0].name, "enp2s0");
+        assert!(specs[0].masquerade);
+        assert_eq!(specs[0].maps[0].ext_port, 8080);
+        assert_eq!(specs[0].redirect_from, vec!["br-svc".to_string()]);
+        assert_eq!(specs[1].name, "wg0");
+        assert!(!specs[1].masquerade);
+        assert!(specs[1].policy_egress_deny);
+        assert!(specs[1].maps.is_empty());
+    }
+
+    #[test]
+    fn parse_book_accepts_dotted_iface_names() {
+        let specs = parse_book(
+            r#"
+[[iface]]
+name = "eth0.100"
+"#,
+        )
+        .unwrap();
+        assert_eq!(specs.len(), 1);
+        assert_eq!(specs[0].name, "eth0.100");
+    }
+
+    #[test]
+    fn parse_book_skips_duplicate_and_nameless() {
+        let specs = parse_book(
+            r#"
+[[iface]]
+name = "eth0"
+
+[[iface]]
+name = "eth0"
+
+[[iface]]
+addr = "auto"
+"#,
+        )
+        .unwrap();
+        assert_eq!(specs.len(), 1);
+        assert_eq!(specs[0].name, "eth0");
+    }
+
+    #[test]
+    fn empty_book_watches_nothing() {
+        let specs = parse_book("").unwrap();
+        assert!(specs.is_empty());
+        let specs = parse_book("version = 1\n").unwrap();
+        assert!(specs.is_empty());
+    }
+
+    #[test]
+    fn load_dir_prefers_config_toml() {
+        let dir = std::env::temp_dir().join(format!("craba-book-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        fs::write(dir.join("enp2s0.toml"), SAMPLE).unwrap();
+        fs::write(dir.join(BOOK_FILE), BOOK).unwrap();
+        let specs = load_dir(&dir).unwrap();
+        fs::remove_dir_all(&dir).unwrap();
+        assert_eq!(specs.len(), 2);
+        assert_eq!(specs[0].name, "enp2s0");
+        assert_eq!(specs[0].maps[0].ext_port, 8080);
+        assert_eq!(specs[1].name, "wg0");
+        assert!(!specs[1].masquerade);
+    }
+
+    #[test]
+    fn load_dir_falls_back_to_per_iface_files() {
+        let dir = std::env::temp_dir().join(format!("craba-files-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        fs::write(dir.join("r-wan.toml"), SAMPLE).unwrap();
+        let specs = load_dir(&dir).unwrap();
+        fs::remove_dir_all(&dir).unwrap();
+        assert_eq!(specs.len(), 1);
+        assert_eq!(specs[0].name, "r-wan");
+        assert_eq!(specs[0].maps[0].ext_port, 8080);
+    }
+
+    #[test]
+    fn parse_book_rejects_unknown_top_level() {
+        assert!(parse_book("unknown = 1\n[[iface]]\nname = \"eth0\"\n").is_err());
+        assert!(parse_book("version = 2\n[[iface]]\nname = \"eth0\"\n").is_err());
+        assert!(parse_book("[iface.enp2s0]\n").is_err());
+        assert!(parse_book("[[iface]]\nname = \"eth0\"\n[nat]\nmasquerade = false\n").is_err());
     }
 }

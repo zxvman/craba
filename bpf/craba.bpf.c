@@ -20,6 +20,16 @@
 #define CRABA_ICMP 1
 #define CRABA_ICMP6 58
 
+/* cilium bpf/lib/ipv6.h: skip at most four extension headers. */
+#define IPV6_MAX_HEADERS 4
+#define NEXTHDR_HOP 0
+#define NEXTHDR_ROUTING 43
+#define NEXTHDR_FRAGMENT 44
+#define NEXTHDR_ESP 50
+#define NEXTHDR_AUTH 51
+#define NEXTHDR_NONE 59
+#define NEXTHDR_DEST 60
+
 #define F_MASQ 1u
 #define F_EGRESS_DENY 2u
 #define F_INGRESS_DENY 4u
@@ -27,6 +37,17 @@
 #define F_NOMASK_FROM 16u
 #define F_NOMASK_TO 32u
 #define F_MASQ6 64u
+#define F_MASQ_FROM6 128u
+#define F_NOMASK_FROM6 256u
+#define F_NOMASK_TO6 512u
+#define F_HAIRPIN 1024u
+
+#ifndef BPF_F_MARK_MANGLED_0
+#define BPF_F_MARK_MANGLED_0 (1U << 5)
+#endif
+#ifndef AF_INET6
+#define AF_INET6 10
+#endif
 
 #define DIR_EGRESS 1
 #define DIR_INGRESS 2
@@ -53,6 +74,7 @@ struct craba_cfg {
 	__u32 udp_sec;
 	__u32 syn_sec;
 	__u32 ext_ip6[4];
+	__u32 self_ip;
 };
 
 struct ct_key {
@@ -87,18 +109,42 @@ struct dnat_key {
 struct dnat_val {
 	__u32 ip;
 	__u16 port;
-	__u16 pad;
+	__u8 nfrom;
+	__u8 pad;
+	__u32 from_net[4];
+	__u32 from_mask[4];
 };
 
 struct dnat6_val {
 	__u32 ip[4];
 	__u16 port;
-	__u16 pad;
+	__u8 nfrom;
+	__u8 pad;
+	__u32 from_net[16];
+	__u32 from_mask[16];
 };
 
 struct lpm_v4 {
 	__u32 prefixlen;
 	__u32 addr;
+};
+
+struct lpm_v6 {
+	__u32 prefixlen;
+	__u8 addr[16];
+};
+
+struct frag6_key {
+	__u32 src[4];
+	__u32 dst[4];
+	__u32 id;
+};
+
+struct frag6_val {
+	__u16 sport;
+	__u16 dport;
+	__u8 proto;
+	__u8 pad[3];
 };
 
 struct filter_rule {
@@ -146,7 +192,8 @@ struct ct6_val {
 	__u16 new_dport;
 	__u8 do_src;
 	__u8 do_dst;
-	__u8 pad[2];
+	__u8 flags;
+	__u8 pad;
 	__u32 gen;
 	__u64 last_seen;
 };
@@ -240,6 +287,37 @@ struct {
 } ct6_map SEC(".maps");
 
 struct {
+	__uint(type, BPF_MAP_TYPE_LPM_TRIE);
+	__uint(max_entries, 64);
+	__uint(map_flags, BPF_F_NO_PREALLOC);
+	__type(key, struct lpm_v6);
+	__type(value, __u32);
+} masq_src6 SEC(".maps");
+
+struct {
+	__uint(type, BPF_MAP_TYPE_LPM_TRIE);
+	__uint(max_entries, 64);
+	__uint(map_flags, BPF_F_NO_PREALLOC);
+	__type(key, struct lpm_v6);
+	__type(value, __u32);
+} nomask_src6 SEC(".maps");
+
+struct {
+	__uint(type, BPF_MAP_TYPE_LPM_TRIE);
+	__uint(max_entries, 64);
+	__uint(map_flags, BPF_F_NO_PREALLOC);
+	__type(key, struct lpm_v6);
+	__type(value, __u32);
+} nomask_dst6 SEC(".maps");
+
+struct {
+	__uint(type, BPF_MAP_TYPE_LRU_HASH);
+	__uint(max_entries, 4096);
+	__type(key, struct frag6_key);
+	__type(value, struct frag6_val);
+} frag6_map SEC(".maps");
+
+struct {
 	__uint(type, BPF_MAP_TYPE_PERCPU_ARRAY);
 	__uint(max_entries, 8);
 	__type(key, __u32);
@@ -262,6 +340,11 @@ static __always_inline struct craba_cfg *load_cfg(void)
 static __always_inline void touch(struct ct_val *v)
 {
 	v->last_seen = bpf_ktime_get_ns();
+}
+
+static __always_inline int ip6_eq(const __u32 a[4], const __u32 b[4])
+{
+	return a[0] == b[0] && a[1] == b[1] && a[2] == b[2] && a[3] == b[3];
 }
 
 static __always_inline __u32 l3_offset(struct __sk_buff *skb, __u32 family)
@@ -309,6 +392,30 @@ static __always_inline int want_snat(const struct craba_cfg *cfg, const struct t
 		return 0;
 	if (cfg->flags & F_MASQ_FROM)
 		return lpm_hit(&masq_src, t->src);
+	return 1;
+}
+
+static __always_inline int lpm6_hit(void *map, const __u32 addr[4])
+{
+	struct lpm_v6 key = {};
+	__u32 *val;
+
+	key.prefixlen = 128;
+	__builtin_memcpy(key.addr, addr, 16);
+	val = bpf_map_lookup_elem(map, &key);
+	return val != 0;
+}
+
+static __always_inline int want_snat6(const struct craba_cfg *cfg, const __u32 src[4], const __u32 dst[4])
+{
+	if (!(cfg->flags & F_MASQ6))
+		return 0;
+	if ((cfg->flags & F_NOMASK_TO6) && lpm6_hit(&nomask_dst6, dst))
+		return 0;
+	if ((cfg->flags & F_NOMASK_FROM6) && lpm6_hit(&nomask_src6, src))
+		return 0;
+	if (cfg->flags & F_MASQ_FROM6)
+		return lpm6_hit(&masq_src6, src);
 	return 1;
 }
 
@@ -399,7 +506,7 @@ static __always_inline int parse4(struct __sk_buff *skb, __u32 l3, struct tuple 
 		fk.proto = proto;
 		fv = bpf_map_lookup_elem(&frag_map, &fk);
 		if (!fv)
-			return -2;
+			return -3;
 		t->sport = fv->sport;
 		t->dport = fv->dport;
 		t->l4 = 0;
@@ -421,8 +528,6 @@ static __always_inline int parse4(struct __sk_buff *skb, __u32 l3, struct tuple 
 		t->sport = id;
 		t->dport = id;
 	} else {
-		if (proto == CRABA_TCP && skb->len < t->l4 + 20)
-			return -1;
 		if (bpf_skb_load_bytes(skb, t->l4, &t->sport, 2) < 0)
 			return -1;
 		if (bpf_skb_load_bytes(skb, t->l4 + 2, &t->dport, 2) < 0)
@@ -443,32 +548,27 @@ static __always_inline int parse4(struct __sk_buff *skb, __u32 l3, struct tuple 
 	return 0;
 }
 
-static __always_inline int csum_partial(struct __sk_buff *skb)
+static __always_inline __u32 l4_flags(const struct tuple *t, int pseudo)
 {
-	return skb->gso_segs != 0;
-}
+	__u32 flags = pseudo ? BPF_F_PSEUDO_HDR : 0;
 
-static __always_inline int l4_csum_ok(struct __sk_buff *skb, struct tuple *t)
-{
-	__be16 csum = 0;
-
-	if (csum_partial(skb) || t->l4 == 0)
-		return 0;
-	if (t->proto != CRABA_UDP)
-		return 1;
-	if (bpf_skb_load_bytes(skb, t->l4 + 6, &csum, 2) < 0)
-		return 0;
-	return csum != 0;
+	if (t->proto == CRABA_UDP)
+		flags |= BPF_F_MARK_MANGLED_0;
+	return flags;
 }
 
 static __always_inline int fix_l4_ip(struct __sk_buff *skb, struct tuple *t, __u32 old_ip, __u32 new_ip)
 {
 	__u32 off;
 
-	if (t->l4 == 0 || t->proto == CRABA_ICMP || !l4_csum_ok(skb, t))
+	if (t->l4 == 0 || t->proto == CRABA_ICMP)
+		return 0;
+	if (t->proto == CRABA_TCP && skb->len < t->l4 + 18)
+		return 0;
+	if (t->proto == CRABA_UDP && skb->len < t->l4 + 8)
 		return 0;
 	off = t->l4 + (t->proto == CRABA_TCP ? 16 : 6);
-	return bpf_l4_csum_replace(skb, off, old_ip, new_ip, BPF_F_PSEUDO_HDR | 4);
+	return bpf_l4_csum_replace(skb, off, old_ip, new_ip, l4_flags(t, 1) | 4);
 }
 
 static __always_inline int fix_l4_port(struct __sk_buff *skb, struct tuple *t, __u16 old_p, __u16 new_p)
@@ -482,10 +582,12 @@ static __always_inline int fix_l4_port(struct __sk_buff *skb, struct tuple *t, _
 			return -1;
 		return bpf_skb_store_bytes(skb, t->l4 + 4, &new_p, 2, 0);
 	}
-	if (!l4_csum_ok(skb, t))
+	if (t->proto == CRABA_TCP && skb->len < t->l4 + 18)
+		return 0;
+	if (t->proto == CRABA_UDP && skb->len < t->l4 + 8)
 		return 0;
 	off = t->l4 + (t->proto == CRABA_TCP ? 16 : 6);
-	return bpf_l4_csum_replace(skb, off, old_p, new_p, 2);
+	return bpf_l4_csum_replace(skb, off, old_p, new_p, l4_flags(t, 0) | 2);
 }
 
 static __always_inline int apply(struct __sk_buff *skb, struct tuple *t, const struct ct_val *v)
@@ -576,15 +678,46 @@ static __always_inline __u16 pick_icmp_id(const struct tuple *t, __u32 ext_ip, _
 	return id;
 }
 
-static __always_inline int tcp_syn(struct __sk_buff *skb, const struct tuple *t)
+static __always_inline __u16 pick_icmp6_id(const __u32 src[4], const __u32 dst[4], const __u32 ext[4],
+					  __u16 orig, __u32 gen)
+{
+	__u16 id = orig;
+	int i;
+
+#pragma unroll
+	for (i = 0; i < 16; i++) {
+		struct ct6_key rev = {};
+		struct ct6_val *v;
+
+		__builtin_memcpy(rev.src, dst, 16);
+		__builtin_memcpy(rev.dst, ext, 16);
+		rev.sport = id;
+		rev.dport = id;
+		rev.proto = CRABA_ICMP6;
+		v = bpf_map_lookup_elem(&ct6_map, &rev);
+		if (!v || v->gen != gen || (v->do_dst && ip6_eq(v->new_dst, src) && v->new_dport == orig))
+			return id;
+		id ^= bpf_htons((__u16)((i + 1) * 0x9e37));
+		if (id == 0)
+			id = bpf_htons(1);
+	}
+	return id;
+}
+
+static __always_inline int tcp_syn_off(struct __sk_buff *skb, __u32 l4, __u8 proto)
 {
 	__u8 flags = 0;
 
-	if (t->proto != CRABA_TCP || t->l4 == 0)
+	if (proto != CRABA_TCP || l4 == 0)
 		return 0;
-	if (bpf_skb_load_bytes(skb, t->l4 + 13, &flags, 1) < 0)
+	if (bpf_skb_load_bytes(skb, l4 + 13, &flags, 1) < 0)
 		return 0;
 	return (flags & 0x02) && !(flags & 0x10);
+}
+
+static __always_inline int tcp_syn(struct __sk_buff *skb, const struct tuple *t)
+{
+	return tcp_syn_off(skb, t->l4, t->proto);
 }
 
 static __always_inline int is_forwarded(struct __sk_buff *skb, const struct tuple *t)
@@ -609,7 +742,83 @@ static __always_inline int is_forwarded(struct __sk_buff *skb, const struct tupl
 	return 1;
 }
 
-static __always_inline int rewrite_icmp_error(struct __sk_buff *skb, struct tuple *outer, __u32 gen)
+static __always_inline int is_local_dest(struct __sk_buff *skb, const struct tuple *t, __u32 ext_ip)
+{
+	struct bpf_fib_lookup fib;
+	int rc;
+
+	if (t->dst == ext_ip)
+		return 1;
+	__builtin_memset(&fib, 0, sizeof(fib));
+	fib.family = 2;
+	fib.l4_protocol = t->proto;
+	fib.sport = t->sport;
+	fib.dport = t->dport;
+	fib.tot_len = (__u16)skb->len;
+	fib.ifindex = skb->ifindex;
+	fib.ipv4_src = t->src;
+	fib.ipv4_dst = t->dst;
+	rc = bpf_fib_lookup(skb, &fib, sizeof(fib), 0);
+	return rc == BPF_FIB_LKUP_RET_NOT_FWDED;
+}
+
+static __always_inline int is_local_dest6(struct __sk_buff *skb, const __u32 src[4],
+					 const __u32 dst[4], const __u32 ext[4])
+{
+	struct bpf_fib_lookup fib;
+	int rc;
+
+	if (ip6_eq(dst, ext))
+		return 1;
+	__builtin_memset(&fib, 0, sizeof(fib));
+	fib.family = AF_INET6;
+	fib.ifindex = skb->ifindex;
+	__builtin_memcpy(fib.ipv6_src, src, 16);
+	__builtin_memcpy(fib.ipv6_dst, dst, 16);
+	rc = bpf_fib_lookup(skb, &fib, sizeof(fib), 0);
+	return rc == BPF_FIB_LKUP_RET_NOT_FWDED;
+}
+
+static __always_inline int dnat_src_ok(const struct dnat_val *dv, __u32 src)
+{
+	int i;
+
+	if (dv->nfrom == 0)
+		return 1;
+#pragma unroll
+	for (i = 0; i < 4; i++) {
+		if (i >= dv->nfrom)
+			break;
+		if ((src & dv->from_mask[i]) == dv->from_net[i])
+			return 1;
+	}
+	return 0;
+}
+
+static __always_inline int dnat6_src_ok(const struct dnat6_val *dv, const __u32 src[4])
+{
+	int i;
+
+	if (dv->nfrom == 0)
+		return 1;
+#pragma unroll
+	for (i = 0; i < 4; i++) {
+		const __u32 *net;
+		const __u32 *mask;
+
+		if (i >= dv->nfrom)
+			break;
+		net = &dv->from_net[i * 4];
+		mask = &dv->from_mask[i * 4];
+		if ((src[0] & mask[0]) == net[0] && (src[1] & mask[1]) == net[1] &&
+		    (src[2] & mask[2]) == net[2] && (src[3] & mask[3]) == net[3])
+			return 1;
+	}
+	return 0;
+}
+
+static __always_inline int rewrite_icmp_error(struct __sk_buff *skb, struct tuple *outer,
+					      const struct craba_cfg *cfg, int egress)
 {
 	struct tuple inner;
 	struct ct_key key;
@@ -623,12 +832,60 @@ static __always_inline int rewrite_icmp_error(struct __sk_buff *skb, struct tupl
 	rc = parse4(skb, inner_l3, &inner);
 	if (rc != 0)
 		return 0;
-	fill_key(&key, &inner);
+	/* Inner is the wire (post-NAT) copy. Swap to the reverse CT key. */
+	__builtin_memset(&key, 0, sizeof(key));
+	key.src = inner.dst;
+	key.dst = inner.src;
+	key.sport = inner.dport;
+	key.dport = inner.sport;
+	key.proto = inner.proto;
 	found = bpf_map_lookup_elem(&ct_map, &key);
-	if (!found || found->gen != gen)
+	if (!found || found->gen != cfg->gen)
 		return 0;
-	if (apply(skb, &inner, found) < 0)
-		return -1;
+	if (found->do_dst) {
+		if (bpf_l3_csum_replace(skb, inner.l3 + 10, inner.src, found->new_dst, 4) < 0)
+			return -1;
+		if (fix_l4_ip(skb, &inner, inner.src, found->new_dst) < 0)
+			return -1;
+		if (bpf_skb_store_bytes(skb, inner.l3 + 12, &found->new_dst, 4, 0) < 0)
+			return -1;
+		if (inner.l4 && found->new_dport && found->new_dport != inner.sport) {
+			if (fix_l4_port(skb, &inner, inner.sport, found->new_dport) < 0)
+				return -1;
+			if (inner.proto != CRABA_ICMP &&
+			    bpf_skb_store_bytes(skb, inner.l4, &found->new_dport, 2, 0) < 0)
+				return -1;
+		}
+		if (!egress && found->new_dst != outer->dst) {
+			if (bpf_l3_csum_replace(skb, outer->l3 + 10, outer->dst, found->new_dst, 4) < 0)
+				return -1;
+			if (bpf_skb_store_bytes(skb, outer->l3 + 16, &found->new_dst, 4, 0) < 0)
+				return -1;
+			outer->dst = found->new_dst;
+		}
+		if (egress && cfg->ext_ip && outer->src != cfg->ext_ip) {
+			if (bpf_l3_csum_replace(skb, outer->l3 + 10, outer->src, cfg->ext_ip, 4) < 0)
+				return -1;
+			if (bpf_skb_store_bytes(skb, outer->l3 + 12, &cfg->ext_ip, 4, 0) < 0)
+				return -1;
+			outer->src = cfg->ext_ip;
+		}
+	}
+	if (found->do_src) {
+		if (bpf_l3_csum_replace(skb, inner.l3 + 10, inner.dst, found->new_src, 4) < 0)
+			return -1;
+		if (fix_l4_ip(skb, &inner, inner.dst, found->new_src) < 0)
+			return -1;
+		if (bpf_skb_store_bytes(skb, inner.l3 + 16, &found->new_src, 4, 0) < 0)
+			return -1;
+		if (inner.l4 && found->new_sport && found->new_sport != inner.dport) {
+			if (fix_l4_port(skb, &inner, inner.dport, found->new_sport) < 0)
+				return -1;
+			if (inner.proto != CRABA_ICMP &&
+			    bpf_skb_store_bytes(skb, inner.l4 + 2, &found->new_sport, 2, 0) < 0)
+				return -1;
+		}
+	}
 	stat_inc(ST_ICMPERR);
 	return 1;
 }
@@ -654,8 +911,6 @@ static __always_inline int craba_egress(struct __sk_buff *skb, __u32 family)
 	struct ct_val fwd;
 	struct ct_val back;
 	struct ct_key rev;
-	struct dnat_key dk;
-	struct dnat_val *dv;
 	__u32 l3;
 	int rc;
 	__u16 ext_id;
@@ -671,9 +926,9 @@ static __always_inline int craba_egress(struct __sk_buff *skb, __u32 family)
 	rc = parse4(skb, l3, &t);
 	if (rc == 1)
 		return TC_ACT_OK;
-	if (rc == -2) {
-		stat_inc(ST_ERR);
-		return TC_ACT_SHOT;
+	if (rc == -3) {
+		stat_inc(ST_FRAG);
+		return TC_ACT_OK;
 	}
 	if (rc < 0)
 		return TC_ACT_OK;
@@ -682,6 +937,8 @@ static __always_inline int craba_egress(struct __sk_buff *skb, __u32 family)
 	found = bpf_map_lookup_elem(&ct_map, &key);
 	if (found && found->gen == cfg->gen) {
 		touch(found);
+		if ((found->flags & CT_SYN) && t.proto == CRABA_TCP && !tcp_syn(skb, &t))
+			found->flags &= (__u8)~CT_SYN;
 		if (apply(skb, &t, found) < 0) {
 			stat_inc(ST_ERR);
 			return TC_ACT_SHOT;
@@ -699,51 +956,9 @@ static __always_inline int craba_egress(struct __sk_buff *skb, __u32 family)
 		return TC_ACT_OK;
 
 	if (t.proto == CRABA_ICMP && t.icmp_type != 8) {
-		if (rewrite_icmp_error(skb, &t, cfg->gen) < 0) {
+		if (rewrite_icmp_error(skb, &t, cfg, 1) < 0) {
 			stat_inc(ST_ERR);
 			return TC_ACT_SHOT;
-		}
-		return TC_ACT_OK;
-	}
-
-	if (t.dst == cfg->ext_ip && t.proto != CRABA_ICMP) {
-		__builtin_memset(&dk, 0, sizeof(dk));
-		dk.proto = t.proto;
-		dk.port = t.dport;
-		dv = bpf_map_lookup_elem(&dnat_map, &dk);
-		if (dv) {
-			__builtin_memset(&fwd, 0, sizeof(fwd));
-			fwd.do_src = 1;
-			fwd.do_dst = 1;
-			fwd.new_src = cfg->ext_ip;
-			fwd.new_dst = dv->ip;
-			fwd.new_sport = t.sport;
-			fwd.new_dport = dv->port;
-			fwd.gen = cfg->gen;
-			if (tcp_syn(skb, &t))
-				fwd.flags = CT_SYN;
-			__builtin_memset(&rev, 0, sizeof(rev));
-			rev.src = dv->ip;
-			rev.dst = cfg->ext_ip;
-			rev.sport = dv->port;
-			rev.dport = t.sport;
-			rev.proto = t.proto;
-			__builtin_memset(&back, 0, sizeof(back));
-			back.do_src = 1;
-			back.do_dst = 1;
-			back.new_src = cfg->ext_ip;
-			back.new_dst = t.src;
-			back.new_sport = t.dport;
-			back.new_dport = t.sport;
-			back.gen = cfg->gen;
-			if (install_pair(&key, &fwd, &rev, &back) < 0)
-				return TC_ACT_OK;
-			if (apply(skb, &t, &fwd) < 0) {
-				stat_inc(ST_ERR);
-				return TC_ACT_SHOT;
-			}
-			stat_inc(ST_HAIRPIN);
-			return TC_ACT_OK;
 		}
 	}
 
@@ -756,9 +971,21 @@ static __always_inline int craba_egress(struct __sk_buff *skb, __u32 family)
 		return TC_ACT_OK;
 	if (t.src == cfg->ext_ip)
 		return TC_ACT_OK;
-	if (t.proto == CRABA_ICMP && t.icmp_type != 8)
+	if (t.proto == CRABA_ICMP && t.icmp_type != 8) {
+		__builtin_memset(&fwd, 0, sizeof(fwd));
+		fwd.do_src = 1;
+		fwd.new_src = cfg->ext_ip;
+		fwd.new_dst = t.dst;
+		fwd.new_sport = t.sport;
+		fwd.new_dport = t.dport;
+		fwd.gen = cfg->gen;
+		if (apply(skb, &t, &fwd) < 0) {
+			stat_inc(ST_ERR);
+			return TC_ACT_SHOT;
+		}
+		stat_inc(ST_SNAT);
 		return TC_ACT_OK;
-
+	}
 	ext_id = t.sport;
 	if (t.proto == CRABA_ICMP)
 		ext_id = pick_icmp_id(&t, cfg->ext_ip, cfg->gen);
@@ -776,7 +1003,7 @@ static __always_inline int craba_egress(struct __sk_buff *skb, __u32 family)
 	__builtin_memset(&rev, 0, sizeof(rev));
 	rev.src = t.dst;
 	rev.dst = cfg->ext_ip;
-	rev.sport = t.dport;
+	rev.sport = t.proto == CRABA_ICMP ? ext_id : t.dport;
 	rev.dport = ext_id;
 	rev.proto = t.proto;
 
@@ -825,9 +1052,9 @@ static __always_inline int craba_ingress(struct __sk_buff *skb, __u32 family)
 	rc = parse4(skb, l3, &t);
 	if (rc == 1)
 		return TC_ACT_OK;
-	if (rc == -2) {
-		stat_inc(ST_ERR);
-		return TC_ACT_SHOT;
+	if (rc == -3) {
+		stat_inc(ST_FRAG);
+		return TC_ACT_OK;
 	}
 	if (rc < 0)
 		return TC_ACT_OK;
@@ -836,6 +1063,8 @@ static __always_inline int craba_ingress(struct __sk_buff *skb, __u32 family)
 	found = bpf_map_lookup_elem(&ct_map, &key);
 	if (found && found->gen == cfg->gen) {
 		touch(found);
+		if ((found->flags & CT_SYN) && t.proto == CRABA_TCP && !tcp_syn(skb, &t))
+			found->flags &= (__u8)~CT_SYN;
 		if (apply(skb, &t, found) < 0) {
 			stat_inc(ST_ERR);
 			return TC_ACT_SHOT;
@@ -847,60 +1076,120 @@ static __always_inline int craba_ingress(struct __sk_buff *skb, __u32 family)
 	}
 
 	if (t.proto == CRABA_ICMP && t.icmp_type != 8) {
-		if (rewrite_icmp_error(skb, &t, cfg->gen) < 0) {
+		if (rewrite_icmp_error(skb, &t, cfg, 0) < 0) {
 			stat_inc(ST_ERR);
 			return TC_ACT_SHOT;
 		}
-		return TC_ACT_OK;
 	}
-
-	if (t.dst != cfg->ext_ip)
-		goto filter;
-	if (t.proto == CRABA_ICMP)
-		goto filter;
 
 	__builtin_memset(&dk, 0, sizeof(dk));
 	dk.proto = t.proto;
 	dk.port = t.dport;
-	dv = bpf_map_lookup_elem(&dnat_map, &dk);
-	if (!dv)
-		goto filter;
+	dv = NULL;
+	if (t.dst == cfg->ext_ip && t.proto != CRABA_ICMP)
+		dv = bpf_map_lookup_elem(&dnat_map, &dk);
+	if (dv) {
+		if (!dnat_src_ok(dv, t.src)) {
+			stat_inc(ST_DROP);
+			return TC_ACT_SHOT;
+		}
+		__builtin_memset(&fwd, 0, sizeof(fwd));
+		fwd.do_dst = 1;
+		fwd.new_src = t.src;
+		fwd.new_dst = dv->ip;
+		fwd.new_sport = t.sport;
+		fwd.new_dport = dv->port;
+		fwd.gen = cfg->gen;
+		if (tcp_syn(skb, &t))
+			fwd.flags = CT_SYN;
 
-	__builtin_memset(&fwd, 0, sizeof(fwd));
-	fwd.do_dst = 1;
-	fwd.new_src = t.src;
-	fwd.new_dst = dv->ip;
-	fwd.new_sport = t.sport;
-	fwd.new_dport = dv->port;
-	fwd.gen = cfg->gen;
-	if (tcp_syn(skb, &t))
-		fwd.flags = CT_SYN;
+		if (cfg->flags & F_HAIRPIN) {
+			__u32 self_ip = cfg->self_ip ? cfg->self_ip : cfg->ext_ip;
+			__u32 orig_src = t.src;
+			__u16 orig_sport = t.sport;
+			__u16 orig_dport = t.dport;
 
-	__builtin_memset(&rev, 0, sizeof(rev));
-	rev.src = dv->ip;
-	rev.dst = t.src;
-	rev.sport = dv->port;
-	rev.dport = t.sport;
-	rev.proto = t.proto;
+			/* ingress: DNAT only so the source stays non-local */
+			__builtin_memset(&rev, 0, sizeof(rev));
+			rev.src = dv->ip;
+			rev.dst = self_ip;
+			rev.sport = dv->port;
+			rev.dport = orig_sport;
+			rev.proto = t.proto;
+			__builtin_memset(&back, 0, sizeof(back));
+			back.do_dst = 1;
+			back.new_src = dv->ip;
+			back.new_dst = orig_src;
+			back.new_sport = dv->port;
+			back.new_dport = orig_sport;
+			back.gen = cfg->gen;
+			if (install_pair(&key, &fwd, &rev, &back) < 0)
+				return TC_ACT_OK;
+			if (apply(skb, &t, &fwd) < 0) {
+				stat_inc(ST_ERR);
+				return TC_ACT_SHOT;
+			}
 
-	__builtin_memset(&back, 0, sizeof(back));
-	back.do_src = 1;
-	back.new_src = cfg->ext_ip;
-	back.new_dst = t.src;
-	back.new_sport = t.dport;
-	back.new_dport = t.sport;
-	back.gen = cfg->gen;
+			/* egress: SNAT to the LAN address; reverse un-DNATs to ext_ip */
+			__builtin_memset(&key, 0, sizeof(key));
+			key.src = orig_src;
+			key.dst = dv->ip;
+			key.sport = orig_sport;
+			key.dport = dv->port;
+			key.proto = t.proto;
+			__builtin_memset(&fwd, 0, sizeof(fwd));
+			fwd.do_src = 1;
+			fwd.new_src = self_ip;
+			fwd.new_dst = dv->ip;
+			fwd.new_sport = orig_sport;
+			fwd.new_dport = dv->port;
+			fwd.gen = cfg->gen;
+			__builtin_memset(&rev, 0, sizeof(rev));
+			rev.src = dv->ip;
+			rev.dst = orig_src;
+			rev.sport = dv->port;
+			rev.dport = orig_sport;
+			rev.proto = t.proto;
+			__builtin_memset(&back, 0, sizeof(back));
+			back.do_src = 1;
+			back.new_src = cfg->ext_ip;
+			back.new_dst = orig_src;
+			back.new_sport = orig_dport;
+			back.new_dport = orig_sport;
+			back.gen = cfg->gen;
+			if (install_pair(&key, &fwd, &rev, &back) < 0)
+				return TC_ACT_OK;
+			stat_inc(ST_HAIRPIN);
+			return TC_ACT_OK;
+		}
 
-	if (install_pair(&key, &fwd, &rev, &back) < 0)
+		__builtin_memset(&rev, 0, sizeof(rev));
+		rev.src = dv->ip;
+		rev.dst = t.src;
+		rev.sport = dv->port;
+		rev.dport = t.sport;
+		rev.proto = t.proto;
+
+		__builtin_memset(&back, 0, sizeof(back));
+		back.do_src = 1;
+		back.new_src = cfg->ext_ip;
+		back.new_dst = t.src;
+		back.new_sport = t.dport;
+		back.new_dport = t.sport;
+		back.gen = cfg->gen;
+
+		if (install_pair(&key, &fwd, &rev, &back) < 0)
+			return TC_ACT_OK;
+		if (apply(skb, &t, &fwd) < 0) {
+			stat_inc(ST_ERR);
+			return TC_ACT_SHOT;
+		}
+		stat_inc(ST_DNAT);
 		return TC_ACT_OK;
-	if (apply(skb, &t, &fwd) < 0) {
-		stat_inc(ST_ERR);
-		return TC_ACT_SHOT;
 	}
-	stat_inc(ST_DNAT);
-	return TC_ACT_OK;
 
-filter:
+	if (is_local_dest(skb, &t, cfg->ext_ip))
+		return TC_ACT_OK;
 	if (filter_decide(cfg, &t, DIR_INGRESS) == ACT_DENY) {
 		stat_inc(ST_DROP);
 		return TC_ACT_SHOT;
@@ -913,12 +1202,47 @@ static __always_inline int ip6_nonzero(const __u32 *ip)
 	return ip[0] | ip[1] | ip[2] | ip[3];
 }
 
-static __always_inline int parse6(struct __sk_buff *skb, __u32 l3, __u32 src[4], __u32 dst[4],
-				  __u16 *sport, __u16 *dport, __u8 *proto)
+static __always_inline int parse6_ports(struct __sk_buff *skb, __u32 l4, __u8 proto,
+					__u16 *sport, __u16 *dport)
 {
-	__u8 ver = 0, nxt = 0, type = 0;
+	__u8 type = 0;
 	__u16 id = 0;
 
+	if (proto == CRABA_TCP || proto == CRABA_UDP) {
+		if (bpf_skb_load_bytes(skb, l4, sport, 2) < 0)
+			return -1;
+		if (bpf_skb_load_bytes(skb, l4 + 2, dport, 2) < 0)
+			return -1;
+		return 0;
+	}
+	if (proto == CRABA_ICMP6) {
+		if (bpf_skb_load_bytes(skb, l4, &type, 1) < 0)
+			return -1;
+		if (type == 128 || type == 129) {
+			if (bpf_skb_load_bytes(skb, l4 + 4, &id, 2) < 0)
+				return -1;
+			*sport = id;
+			*dport = id;
+			return 0;
+		}
+		if (type == 1 || type == 2 || type == 3 || type == 4)
+			return -4;
+		return -2;
+	}
+	return -2;
+}
+
+/* Walk at most IPV6_MAX_HEADERS like cilium ipv6_hdrlen_offset / landscape ip6_scan_ext. */
+static __always_inline int parse6(struct __sk_buff *skb, __u32 l3, __u32 src[4], __u32 dst[4],
+				  __u16 *sport, __u16 *dport, __u8 *proto, __u32 *l4_off)
+{
+	__u8 ver = 0, nxt = 0;
+	__u32 off;
+	__u32 frag_id = 0;
+	int i, seen_frag = 0, later_frag = 0;
+
+	*sport = 0;
+	*dport = 0;
 	if (bpf_skb_load_bytes(skb, l3, &ver, 1) < 0)
 		return -1;
 	if ((ver >> 4) != 6)
@@ -929,50 +1253,253 @@ static __always_inline int parse6(struct __sk_buff *skb, __u32 l3, __u32 src[4],
 		return -1;
 	if (bpf_skb_load_bytes(skb, l3 + 24, dst, 16) < 0)
 		return -1;
+	off = l3 + 40;
+
+#pragma unroll
+	for (i = 0; i < IPV6_MAX_HEADERS; i++) {
+		__u8 ext[2];
+		__u16 foff = 0;
+
+		if (nxt == CRABA_TCP || nxt == CRABA_UDP || nxt == CRABA_ICMP6)
+			break;
+		if (nxt == NEXTHDR_NONE || nxt == NEXTHDR_ESP)
+			return -2;
+		if (off > l3 + 256)
+			return -1;
+		if (nxt == NEXTHDR_FRAGMENT) {
+			if (seen_frag)
+				return -1;
+			if (bpf_skb_load_bytes(skb, off, &nxt, 1) < 0)
+				return -1;
+			if (bpf_skb_load_bytes(skb, off + 2, &foff, 2) < 0)
+				return -1;
+			if (bpf_skb_load_bytes(skb, off + 4, &frag_id, 4) < 0)
+				return -1;
+			off += 8;
+			seen_frag = 1;
+			if (bpf_ntohs(foff) & 0xfff8) {
+				later_frag = 1;
+				break;
+			}
+			continue;
+		}
+		if (nxt == NEXTHDR_HOP || nxt == NEXTHDR_ROUTING || nxt == NEXTHDR_DEST) {
+			if (bpf_skb_load_bytes(skb, off, ext, 2) < 0)
+				return -1;
+			nxt = ext[0];
+			off += ((__u32)ext[1] + 1) << 3;
+			continue;
+		}
+		if (nxt == NEXTHDR_AUTH) {
+			if (bpf_skb_load_bytes(skb, off, ext, 2) < 0)
+				return -1;
+			nxt = ext[0];
+			off += ((__u32)ext[1] + 2) << 2;
+			continue;
+		}
+		return -2;
+	}
+
 	*proto = nxt;
-	if (nxt == CRABA_TCP || nxt == CRABA_UDP) {
-		if (bpf_skb_load_bytes(skb, l3 + 40, sport, 2) < 0)
-			return -1;
-		if (bpf_skb_load_bytes(skb, l3 + 42, dport, 2) < 0)
-			return -1;
+	if (later_frag) {
+		struct frag6_key fk = {};
+		struct frag6_val *fv;
+
+		__builtin_memcpy(fk.src, src, 16);
+		__builtin_memcpy(fk.dst, dst, 16);
+		fk.id = frag_id;
+		fv = bpf_map_lookup_elem(&frag6_map, &fk);
+		if (!fv)
+			return -3;
+		*sport = fv->sport;
+		*dport = fv->dport;
+		*proto = fv->proto;
+		*l4_off = 0;
 		return 0;
 	}
-	if (nxt == CRABA_ICMP6) {
-		if (bpf_skb_load_bytes(skb, l3 + 40, &type, 1) < 0)
-			return -1;
-		if (type != 128 && type != 129)
-			return -1;
-		if (bpf_skb_load_bytes(skb, l3 + 44, &id, 2) < 0)
-			return -1;
-		*sport = id;
-		*dport = id;
-		return 0;
+	if (nxt != CRABA_TCP && nxt != CRABA_UDP && nxt != CRABA_ICMP6)
+		return -2;
+	*l4_off = off;
+	{
+		int rc = parse6_ports(skb, off, nxt, sport, dport);
+
+		if (rc < 0)
+			return rc;
 	}
-	return -1;
+	if (seen_frag) {
+		struct frag6_key fk = {};
+		struct frag6_val fv = {};
+
+		__builtin_memcpy(fk.src, src, 16);
+		__builtin_memcpy(fk.dst, dst, 16);
+		fk.id = frag_id;
+		fv.sport = *sport;
+		fv.dport = *dport;
+		fv.proto = nxt;
+		bpf_map_update_elem(&frag6_map, &fk, &fv, BPF_ANY);
+	}
+	return 0;
 }
 
-static __always_inline int apply6(struct __sk_buff *skb, __u32 l3, __u8 proto, const struct ct6_val *v)
+static __always_inline int fix6_addr(struct __sk_buff *skb, __u32 csum_off, const __u32 *old,
+				     const __u32 *neu, int flags);
+
+static __always_inline int rewrite_icmp6_error(struct __sk_buff *skb, __u32 l3, __u32 l4,
+					       const __u32 outer_src[4], const __u32 outer_dst[4],
+					       const struct craba_cfg *cfg, int egress)
 {
-	if (v->do_src) {
-		if (bpf_skb_store_bytes(skb, l3 + 8, v->new_src, 16, 0) < 0)
+	__u32 isrc[4], idst[4];
+	__u16 isport = 0, idport = 0;
+	__u8 iproto = 0;
+	__u32 il4 = 0, inner_l3;
+	struct ct6_key key = {};
+	struct ct6_val *found;
+	int rc;
+
+	inner_l3 = l4 + 8;
+	rc = parse6(skb, inner_l3, isrc, idst, &isport, &idport, &iproto, &il4);
+	if (rc != 0)
+		return 0;
+	__builtin_memcpy(key.src, idst, 16);
+	__builtin_memcpy(key.dst, isrc, 16);
+	key.sport = idport;
+	key.dport = isport;
+	key.proto = iproto;
+	found = bpf_map_lookup_elem(&ct6_map, &key);
+	if (!found || found->gen != cfg->gen)
+		return 0;
+	if (found->do_dst) {
+		if (fix6_addr(skb, l4 + 2, isrc, found->new_dst, 0) < 0)
 			return -1;
-		if (proto == CRABA_ICMP6 && v->new_sport) {
-			if (bpf_skb_store_bytes(skb, l3 + 44, &v->new_sport, 2, 0) < 0)
+		if (bpf_skb_store_bytes(skb, inner_l3 + 8, found->new_dst, 16, 0) < 0)
+			return -1;
+		if (il4 && found->new_dport && found->new_dport != isport) {
+			if (bpf_l4_csum_replace(skb, l4 + 2, isport, found->new_dport, 2) < 0)
 				return -1;
-		} else if (proto != CRABA_ICMP6 && v->new_sport) {
-			if (bpf_skb_store_bytes(skb, l3 + 40, &v->new_sport, 2, 0) < 0)
+			if (iproto == CRABA_ICMP6) {
+				if (bpf_skb_store_bytes(skb, il4 + 4, &found->new_dport, 2, 0) < 0)
+					return -1;
+			} else if (bpf_skb_store_bytes(skb, il4, &found->new_dport, 2, 0) < 0) {
+				return -1;
+			}
+		}
+		if (!egress) {
+			if (fix6_addr(skb, l4 + 2, outer_dst, found->new_dst, BPF_F_PSEUDO_HDR) < 0)
+				return -1;
+			if (bpf_skb_store_bytes(skb, l3 + 24, found->new_dst, 16, 0) < 0)
+				return -1;
+		}
+		if (egress && ip6_nonzero(cfg->ext_ip6) && !ip6_eq(outer_src, cfg->ext_ip6)) {
+			if (fix6_addr(skb, l4 + 2, outer_src, cfg->ext_ip6, BPF_F_PSEUDO_HDR) < 0)
+				return -1;
+			if (bpf_skb_store_bytes(skb, l3 + 8, cfg->ext_ip6, 16, 0) < 0)
 				return -1;
 		}
 	}
+	if (found->do_src) {
+		if (fix6_addr(skb, l4 + 2, idst, found->new_src, 0) < 0)
+			return -1;
+		if (bpf_skb_store_bytes(skb, inner_l3 + 24, found->new_src, 16, 0) < 0)
+			return -1;
+		if (il4 && found->new_sport && found->new_sport != idport) {
+			if (bpf_l4_csum_replace(skb, l4 + 2, idport, found->new_sport, 2) < 0)
+				return -1;
+			if (iproto != CRABA_ICMP6 &&
+			    bpf_skb_store_bytes(skb, il4 + 2, &found->new_sport, 2, 0) < 0)
+				return -1;
+		}
+	}
+	stat_inc(ST_ICMPERR);
+	return 1;
+}
+
+static __always_inline int fix6_addr(struct __sk_buff *skb, __u32 csum_off, const __u32 *old,
+				     const __u32 *neu, int flags)
+{
+	int i;
+
+#pragma unroll
+	for (i = 0; i < 4; i++) {
+		if (old[i] == neu[i])
+			continue;
+		if (bpf_l4_csum_replace(skb, csum_off, old[i], neu[i], flags | 4) < 0)
+			return -1;
+	}
+	return 0;
+}
+
+static __always_inline int apply6(struct __sk_buff *skb, __u32 l3, __u32 l4, __u8 proto, const struct ct6_val *v)
+{
+	__u32 csum_off = 0;
+	__u32 old[4];
+	__u16 old_p = 0;
+	__u32 cflags = BPF_F_PSEUDO_HDR;
+	__u32 pflags = 2;
+
+	if (l4) {
+		if (proto == CRABA_TCP)
+			csum_off = l4 + 16;
+		else if (proto == CRABA_UDP)
+			csum_off = l4 + 6;
+		else if (proto == CRABA_ICMP6)
+			csum_off = l4 + 2;
+	}
+	if (proto == CRABA_UDP) {
+		cflags |= BPF_F_MARK_MANGLED_0;
+		pflags |= BPF_F_MARK_MANGLED_0;
+	}
+	if (v->do_src) {
+		if (bpf_skb_load_bytes(skb, l3 + 8, old, 16) < 0)
+			return -1;
+		if (csum_off && fix6_addr(skb, csum_off, old, v->new_src, cflags) < 0)
+			return -1;
+		if (bpf_skb_store_bytes(skb, l3 + 8, v->new_src, 16, 0) < 0)
+			return -1;
+		if (l4 && v->new_sport) {
+			if (proto == CRABA_ICMP6) {
+				if (bpf_skb_load_bytes(skb, l4 + 4, &old_p, 2) < 0)
+					return -1;
+				if (csum_off && old_p != v->new_sport &&
+				    bpf_l4_csum_replace(skb, csum_off, old_p, v->new_sport, pflags) < 0)
+					return -1;
+				if (bpf_skb_store_bytes(skb, l4 + 4, &v->new_sport, 2, 0) < 0)
+					return -1;
+			} else {
+				if (bpf_skb_load_bytes(skb, l4, &old_p, 2) < 0)
+					return -1;
+				if (csum_off && old_p != v->new_sport &&
+				    bpf_l4_csum_replace(skb, csum_off, old_p, v->new_sport, pflags) < 0)
+					return -1;
+				if (bpf_skb_store_bytes(skb, l4, &v->new_sport, 2, 0) < 0)
+					return -1;
+			}
+		}
+	}
 	if (v->do_dst) {
+		if (bpf_skb_load_bytes(skb, l3 + 24, old, 16) < 0)
+			return -1;
+		if (csum_off && fix6_addr(skb, csum_off, old, v->new_dst, cflags) < 0)
+			return -1;
 		if (bpf_skb_store_bytes(skb, l3 + 24, v->new_dst, 16, 0) < 0)
 			return -1;
-		if (proto == CRABA_ICMP6 && v->new_dport) {
-			if (bpf_skb_store_bytes(skb, l3 + 44, &v->new_dport, 2, 0) < 0)
-				return -1;
-		} else if (proto != CRABA_ICMP6 && v->new_dport) {
-			if (bpf_skb_store_bytes(skb, l3 + 42, &v->new_dport, 2, 0) < 0)
-				return -1;
+		if (l4 && v->new_dport) {
+			if (proto == CRABA_ICMP6) {
+				if (bpf_skb_load_bytes(skb, l4 + 4, &old_p, 2) < 0)
+					return -1;
+				if (csum_off && old_p != v->new_dport &&
+				    bpf_l4_csum_replace(skb, csum_off, old_p, v->new_dport, pflags) < 0)
+					return -1;
+				if (bpf_skb_store_bytes(skb, l4 + 4, &v->new_dport, 2, 0) < 0)
+					return -1;
+			} else {
+				if (bpf_skb_load_bytes(skb, l4 + 2, &old_p, 2) < 0)
+					return -1;
+				if (csum_off && old_p != v->new_dport &&
+				    bpf_l4_csum_replace(skb, csum_off, old_p, v->new_dport, pflags) < 0)
+					return -1;
+				if (bpf_skb_store_bytes(skb, l4 + 2, &v->new_dport, 2, 0) < 0)
+					return -1;
+			}
 		}
 	}
 	return 0;
@@ -988,17 +1515,65 @@ static __always_inline int craba6(struct __sk_buff *skb, __u32 family, int egres
 	struct ct6_key rev = {};
 	struct dnat_key dk = {};
 	struct dnat6_val *dv;
-	__u32 l3, src[4], dst[4];
-	__u16 sport = 0, dport = 0;
+	__u32 l3, l4 = 0, src[4], dst[4];
+	__u16 sport = 0, dport = 0, orig_sport;
 	__u8 proto = 0;
-	int i;
+	int prc;
 
 	cfg = load_cfg();
 	if (!cfg || !ip6_nonzero(cfg->ext_ip6))
 		return TC_ACT_OK;
 	l3 = l3_offset(skb, family);
-	if (parse6(skb, l3, src, dst, &sport, &dport, &proto) < 0)
+	prc = parse6(skb, l3, src, dst, &sport, &dport, &proto, &l4);
+	if (prc == -3) {
+		stat_inc(ST_FRAG);
+		return TC_ACT_SHOT;
+	}
+	if (prc == -4) {
+		int er = rewrite_icmp6_error(skb, l3, l4, src, dst, cfg, egress);
+
+		if (er < 0) {
+			stat_inc(ST_ERR);
+			return TC_ACT_SHOT;
+		}
+		if (er == 1)
+			return TC_ACT_OK;
+		if (egress && (cfg->flags & F_EGRESS_DENY)) {
+			stat_inc(ST_DROP);
+			return TC_ACT_SHOT;
+		}
+		if (!egress && is_local_dest6(skb, src, dst, cfg->ext_ip6))
+			return TC_ACT_OK;
+		if (!egress && (cfg->flags & F_INGRESS_DENY)) {
+			stat_inc(ST_DROP);
+			return TC_ACT_SHOT;
+		}
+		if (egress && want_snat6(cfg, src, dst) && !ip6_eq(src, cfg->ext_ip6)) {
+			if (fix6_addr(skb, l4 + 2, src, cfg->ext_ip6, BPF_F_PSEUDO_HDR) < 0) {
+				stat_inc(ST_ERR);
+				return TC_ACT_SHOT;
+			}
+			if (bpf_skb_store_bytes(skb, l3 + 8, cfg->ext_ip6, 16, 0) < 0) {
+				stat_inc(ST_ERR);
+				return TC_ACT_SHOT;
+			}
+			stat_inc(ST_SNAT);
+		}
 		return TC_ACT_OK;
+	}
+	if (prc < 0) {
+		if (prc == -2 && is_local_dest6(skb, src, dst, cfg->ext_ip6))
+			return TC_ACT_OK;
+		if (!egress && (cfg->flags & F_INGRESS_DENY)) {
+			stat_inc(ST_DROP);
+			return TC_ACT_SHOT;
+		}
+		if (egress && (cfg->flags & F_EGRESS_DENY)) {
+			stat_inc(ST_DROP);
+			return TC_ACT_SHOT;
+		}
+		return TC_ACT_OK;
+	}
 	__builtin_memcpy(key.src, src, 16);
 	__builtin_memcpy(key.dst, dst, 16);
 	key.sport = sport;
@@ -1007,7 +1582,9 @@ static __always_inline int craba6(struct __sk_buff *skb, __u32 family, int egres
 	found = bpf_map_lookup_elem(&ct6_map, &key);
 	if (found && found->gen == cfg->gen) {
 		found->last_seen = bpf_ktime_get_ns();
-		if (apply6(skb, l3, proto, found) < 0) {
+		if ((found->flags & CT_SYN) && proto == CRABA_TCP && !tcp_syn_off(skb, l4, proto))
+			found->flags &= (__u8)~CT_SYN;
+		if (apply6(skb, l3, l4, proto, found) < 0) {
 			stat_inc(ST_ERR);
 			return TC_ACT_SHOT;
 		}
@@ -1017,8 +1594,17 @@ static __always_inline int craba6(struct __sk_buff *skb, __u32 family, int egres
 	if (skb->ingress_ifindex == 0)
 		return TC_ACT_OK;
 	if (egress) {
-		if (!(cfg->flags & F_MASQ6))
+		if (cfg->flags & F_EGRESS_DENY) {
+			stat_inc(ST_DROP);
+			return TC_ACT_SHOT;
+		}
+		if (!want_snat6(cfg, src, dst))
 			return TC_ACT_OK;
+		orig_sport = sport;
+		if (proto == CRABA_ICMP6)
+			sport = pick_icmp6_id(src, dst, cfg->ext_ip6, orig_sport, cfg->gen);
+		if (sport == 0)
+			sport = bpf_htons(1);
 		fwd.do_src = 1;
 		__builtin_memcpy(fwd.new_src, cfg->ext_ip6, 16);
 		__builtin_memcpy(fwd.new_dst, dst, 16);
@@ -1026,38 +1612,49 @@ static __always_inline int craba6(struct __sk_buff *skb, __u32 family, int egres
 		fwd.new_dport = dport;
 		fwd.gen = cfg->gen;
 		fwd.last_seen = bpf_ktime_get_ns();
+		if (tcp_syn_off(skb, l4, proto))
+			fwd.flags = CT_SYN;
 		__builtin_memcpy(rev.src, dst, 16);
 		__builtin_memcpy(rev.dst, cfg->ext_ip6, 16);
-		rev.sport = dport;
+		rev.sport = proto == CRABA_ICMP6 ? sport : dport;
 		rev.dport = sport;
 		rev.proto = proto;
 		back.do_dst = 1;
 		__builtin_memcpy(back.new_src, dst, 16);
 		__builtin_memcpy(back.new_dst, src, 16);
 		back.new_sport = dport;
-		back.new_dport = sport;
+		back.new_dport = orig_sport;
 		back.gen = cfg->gen;
 		back.last_seen = fwd.last_seen;
 		if (bpf_map_update_elem(&ct6_map, &key, &fwd, BPF_ANY) < 0)
 			return TC_ACT_OK;
 		if (bpf_map_update_elem(&ct6_map, &rev, &back, BPF_ANY) < 0)
 			return TC_ACT_OK;
-		if (apply6(skb, l3, proto, &fwd) < 0) {
+		if (apply6(skb, l3, l4, proto, &fwd) < 0) {
 			stat_inc(ST_ERR);
 			return TC_ACT_SHOT;
 		}
 		stat_inc(ST_SNAT);
 		return TC_ACT_OK;
 	}
-	for (i = 0; i < 4; i++) {
-		if (dst[i] != cfg->ext_ip6[i])
-			return TC_ACT_OK;
+	if (is_local_dest6(skb, src, dst, cfg->ext_ip6) && !ip6_eq(dst, cfg->ext_ip6))
+		return TC_ACT_OK;
+	if (!ip6_eq(dst, cfg->ext_ip6)) {
+		if (cfg->flags & F_INGRESS_DENY) {
+			stat_inc(ST_DROP);
+			return TC_ACT_SHOT;
+		}
+		return TC_ACT_OK;
 	}
 	dk.proto = proto;
 	dk.port = dport;
 	dv = bpf_map_lookup_elem(&dnat6_map, &dk);
 	if (!dv)
 		return TC_ACT_OK;
+	if (!dnat6_src_ok(dv, src)) {
+		stat_inc(ST_DROP);
+		return TC_ACT_SHOT;
+	}
 	fwd.do_dst = 1;
 	__builtin_memcpy(fwd.new_src, src, 16);
 	__builtin_memcpy(fwd.new_dst, dv->ip, 16);
@@ -1065,6 +1662,8 @@ static __always_inline int craba6(struct __sk_buff *skb, __u32 family, int egres
 	fwd.new_dport = dv->port;
 	fwd.gen = cfg->gen;
 	fwd.last_seen = bpf_ktime_get_ns();
+	if (tcp_syn_off(skb, l4, proto))
+		fwd.flags = CT_SYN;
 	__builtin_memcpy(rev.src, dv->ip, 16);
 	__builtin_memcpy(rev.dst, src, 16);
 	rev.sport = dv->port;
@@ -1081,7 +1680,7 @@ static __always_inline int craba6(struct __sk_buff *skb, __u32 family, int egres
 		return TC_ACT_OK;
 	if (bpf_map_update_elem(&ct6_map, &rev, &back, BPF_ANY) < 0)
 		return TC_ACT_OK;
-	if (apply6(skb, l3, proto, &fwd) < 0) {
+	if (apply6(skb, l3, l4, proto, &fwd) < 0) {
 		stat_inc(ST_ERR);
 		return TC_ACT_SHOT;
 	}
@@ -1089,7 +1688,7 @@ static __always_inline int craba6(struct __sk_buff *skb, __u32 family, int egres
 	return TC_ACT_OK;
 }
 
-static __always_inline int dispatch(struct __sk_buff *skb, __u32 family, int egress)
+static __always_inline int dispatch4(struct __sk_buff *skb, __u32 family, int egress)
 {
 	__u8 ver = 0;
 	__u32 l3 = l3_offset(skb, family);
@@ -1097,32 +1696,68 @@ static __always_inline int dispatch(struct __sk_buff *skb, __u32 family, int egr
 	if (bpf_skb_load_bytes(skb, l3, &ver, 1) < 0)
 		return TC_ACT_OK;
 	if ((ver >> 4) == 6)
-		return craba6(skb, family, egress);
+		return TC_ACT_OK;
 	return egress ? craba_egress(skb, family) : craba_ingress(skb, family);
+}
+
+static __always_inline int dispatch6(struct __sk_buff *skb, __u32 family, int egress)
+{
+	__u8 ver = 0;
+	__u32 l3 = l3_offset(skb, family);
+
+	if (bpf_skb_load_bytes(skb, l3, &ver, 1) < 0)
+		return TC_ACT_OK;
+	if ((ver >> 4) != 6)
+		return TC_ACT_OK;
+	return craba6(skb, family, egress);
 }
 
 SEC("classifier/craba_egress")
 int craba_egress_eth(struct __sk_buff *skb)
 {
-	return dispatch(skb, 14, 1);
+	return dispatch4(skb, 14, 1);
 }
 
 SEC("classifier/craba_ingress")
 int craba_ingress_eth(struct __sk_buff *skb)
 {
-	return dispatch(skb, 14, 0);
+	return dispatch4(skb, 14, 0);
 }
 
 SEC("classifier/craba_egress_l3")
 int craba_egress_l3(struct __sk_buff *skb)
 {
-	return dispatch(skb, 0, 1);
+	return dispatch4(skb, 0, 1);
 }
 
 SEC("classifier/craba_ingress_l3")
 int craba_ingress_l3(struct __sk_buff *skb)
 {
-	return dispatch(skb, 0, 0);
+	return dispatch4(skb, 0, 0);
+}
+
+SEC("classifier/craba_egress6")
+int craba_egress6_eth(struct __sk_buff *skb)
+{
+	return dispatch6(skb, 14, 1);
+}
+
+SEC("classifier/craba_ingress6")
+int craba_ingress6_eth(struct __sk_buff *skb)
+{
+	return dispatch6(skb, 14, 0);
+}
+
+SEC("classifier/craba_egress6_l3")
+int craba_egress6_l3(struct __sk_buff *skb)
+{
+	return dispatch6(skb, 0, 1);
+}
+
+SEC("classifier/craba_ingress6_l3")
+int craba_ingress6_l3(struct __sk_buff *skb)
+{
+	return dispatch6(skb, 0, 0);
 }
 
 char LICENSE[] SEC("license") = "GPL";
