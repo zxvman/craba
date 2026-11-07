@@ -23,7 +23,7 @@ fn main() {
     let status = Command::new("clang")
         .args([
             "-O2",
-            "-g0",
+            "-g",
             "-Wall",
             "-fno-addrsig",
             "-Wextra",

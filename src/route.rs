@@ -1,10 +1,10 @@
 use std::collections::BTreeSet;
-use std::process::Command;
 
-use anyhow::{bail, Context, Result};
+use anyhow::{Context, Result};
 use serde_json::Value;
 
 use crate::config::{FromRule, OwnedRoute, RULE_PREF_BASE, RULE_PREF_END};
+use crate::ipcmd::{ip, ip_out};
 
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord)]
 pub struct LiveRule {
@@ -22,17 +22,41 @@ pub struct LiveRoute {
 }
 
 pub fn assign_rules(rules: &[(String, FromRule)]) -> Vec<LiveRule> {
-    let mut sorted = rules.to_vec();
-    sorted.sort();
-    sorted
-        .into_iter()
-        .enumerate()
-        .map(|(i, (_iface, rule))| LiveRule {
-            pref: RULE_PREF_BASE + i as u32,
-            cidr: rule.cidr,
+    let mut used = BTreeSet::new();
+    let mut out = Vec::new();
+    for (iface, rule) in rules {
+        let mut pref = rule.pref.unwrap_or_else(|| hash_pref(iface, &rule.cidr, rule.table));
+        if rule.pref.is_none() {
+            while used.contains(&pref) {
+                pref = if pref >= RULE_PREF_END {
+                    RULE_PREF_BASE
+                } else {
+                    pref + 1
+                };
+            }
+        }
+        used.insert(pref);
+        out.push(LiveRule {
+            pref,
+            cidr: rule.cidr.clone(),
             table: rule.table,
-        })
-        .collect()
+        });
+    }
+    out
+}
+
+fn hash_pref(iface: &str, cidr: &str, table: u32) -> u32 {
+    let mut h: u32 = 2166136261;
+    for b in iface
+        .bytes()
+        .chain(std::iter::once(b':'))
+        .chain(cidr.bytes())
+        .chain(table.to_le_bytes())
+    {
+        h ^= u32::from(b);
+        h = h.wrapping_mul(16777619);
+    }
+    RULE_PREF_BASE + h % (RULE_PREF_END - RULE_PREF_BASE + 1)
 }
 
 pub fn desired_routes(items: &[(String, OwnedRoute)]) -> BTreeSet<LiveRoute> {
@@ -193,24 +217,6 @@ fn json_u32(value: Option<&Value>) -> Option<u32> {
         return u32::try_from(n).ok();
     }
     value.as_str()?.parse().ok()
-}
-
-fn ip(args: &[&str]) -> Result<()> {
-    let output = Command::new("ip").args(args).output().context("run ip")?;
-    if output.status.success() {
-        return Ok(());
-    }
-    let err = String::from_utf8_lossy(&output.stderr);
-    bail!("ip {} failed: {}", args.join(" "), err.trim());
-}
-
-fn ip_out(args: &[&str]) -> Result<String> {
-    let output = Command::new("ip").args(args).output().context("run ip")?;
-    if !output.status.success() {
-        let err = String::from_utf8_lossy(&output.stderr);
-        bail!("ip {} failed: {}", args.join(" "), err.trim());
-    }
-    Ok(String::from_utf8(output.stdout).context("ip utf8")?)
 }
 
 fn log(line: String) {

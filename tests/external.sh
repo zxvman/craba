@@ -122,8 +122,11 @@ uplink() {
 
 write_map() {
     local exit_if=$1
-    cat >"$DIR/$exit_if" <<'EOF'
-map tcp 18080 10.1.0.2 80
+    cat >"$DIR/${exit_if}.toml" <<'EOF'
+[[map]]
+proto = "tcp"
+ext = "18080"
+dst = "10.1.0.2:80"
 EOF
 }
 
@@ -293,7 +296,7 @@ check_ping veth 10.51.0.1 ka-hw
 check_redirect veth 10.51.0.1
 
 say "veth: detach keel, same ping must fail"
-rm -f "$DIR/ka-wan"
+rm -f "$DIR/ka-wan.toml"
 wait_log "detached ka-wan"
 if ns ka-cl ping -4 -c 1 -W 2 "$WAN_IP"; then
     fail "veth ping still works after detach"
@@ -348,10 +351,20 @@ ns ka-rt ip link set k-tun up
 ns ka-rt ip route add default via 10.52.0.2 dev k-tun
 ip route replace 10.52.0.1/32 via 10.53.0.1 dev ka-ht
 masq 10.52.0.1
-cat >"$DIR/k-tun" <<'EOF'
-map tcp 18080 10.1.0.2 80
-from 10.1.0.0/24 table 110
-route 0.0.0.0/0 via 10.52.0.2 table 110
+cat >"$DIR/k-tun.toml" <<'EOF'
+[[map]]
+proto = "tcp"
+ext = "18080"
+dst = "10.1.0.2:80"
+
+[[rule]]
+from = "10.1.0.0/24"
+table = 110
+
+[[route]]
+dst = "0.0.0.0/0"
+via = "10.52.0.2"
+table = 110
 EOF
 start_keel
 wait_log "config k-tun addr=10.52.0.1 gen=1 maps=1"

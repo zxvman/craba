@@ -1,35 +1,40 @@
 mod config;
+mod control;
 mod dataplane;
+mod ipcmd;
 mod link;
 mod route;
 mod watch;
 
 use std::collections::HashMap;
 use std::env;
-use std::fs;
+use std::fs::{self, File, OpenOptions};
 use std::io::{self, Write};
 use std::net::Ipv4Addr;
-use std::path::PathBuf;
+use std::os::unix::io::AsRawFd;
+use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 use std::thread;
 use std::time::Duration;
 
-use anyhow::{Context, Result};
+use anyhow::{bail, Context, Result};
 
-use crate::config::{load_dir, FromRule, IfaceSpec, OwnedRoute};
+use crate::config::{load_dir, migrate_dir, AddrMode, FromRule, IfaceSpec, L3Mode, OwnedRoute};
+use crate::control::Overlay;
 use crate::dataplane::Attached;
 use crate::link::{inspect, Presence};
-use crate::route::{assign_rules, desired_routes, sweep_startup, sync, LiveRule};
+use crate::route::{assign_rules, desired_routes, sweep_startup, sync};
 
 struct Live {
     addr: Ipv4Addr,
     l3_off: u32,
     gen: u32,
-    maps: Vec<config::PortMap>,
+    spec: IfaceSpec,
+    extra: Vec<config::PortMap>,
     attached: Attached,
-    stats: [u64; 4],
+    stats: [u64; 8],
 }
 
 fn main() -> ExitCode {
@@ -41,40 +46,37 @@ fn main() -> ExitCode {
 }
 
 fn run() -> Result<()> {
-    let Some(dir) = take_dir()? else {
-        eprintln!(
-            "\
-keel 常驻监视接管目录里的网卡，只做包的搬运。
-
-用法:
-  keel
-  keel run <接管目录>
-
-不带参数时监视 {dir}，交给 systemd 拉起。
-`keel run` 用在测试，或另一个网络命名空间里的那一份。
-
-文件名是网卡名。地址用网卡上已经有的 IPv4，keel 不分配地址。
-从这块网卡转发出去的包，源地址改成这个地址；回来的包改回。
-
-  map tcp <外部端口> <内部地址> <内部端口>
-  map udp <外部端口> <内部地址> <内部端口>
-  from <网段> table <表号>
-  route <网段> dev table <表号>
-  route <网段> via <下一跳> table <表号>
-
-策略路由使用优先级 20000-20999，路由协议号 200。名字从目录删除后，这两样会被撤掉。
-放进目录的是出口网卡：物理口、wg、tun。容器桥自己留着直连路由即可。",
-            dir = config::DEFAULT_DIR,
-        );
+    let cmd = take_cmd()?;
+    if matches!(cmd, Cmd::Help) {
+        print_usage();
+        return Ok(());
+    }
+    if let Cmd::Migrate(dir) = cmd {
+        let n = migrate_dir(&dir)?;
+        if n == 0 {
+            eprintln!("keel: nothing to migrate in {}", dir.display());
+        }
+        return Ok(());
+    }
+    let Cmd::Run(dir) = cmd else {
+        print_usage();
         return Ok(());
     };
     fs::create_dir_all(&dir).with_context(|| format!("create {}", dir.display()))?;
+    let _lock = take_lock(&dir)?;
 
     let stop = Arc::new(AtomicBool::new(false));
     signal_hook::flag::register(signal_hook::consts::SIGTERM, Arc::clone(&stop))?;
     signal_hook::flag::register(signal_hook::consts::SIGINT, Arc::clone(&stop))?;
 
     sweep_startup().context("sweep leftover keel routes")?;
+    let overlay = Arc::new(Mutex::new(Overlay::default()));
+    let sock = control::sock_path(&dir);
+    if let Err(err) = control::spawn(sock.clone(), Arc::clone(&overlay)) {
+        eprintln!("keel: control socket off: {err:#}");
+    } else {
+        log(format!("control {}", sock.display()));
+    }
     let mut wake = match watch::Watch::open(&dir) {
         Ok(watch) => Some(watch),
         Err(err) => {
@@ -87,7 +89,7 @@ keel 常驻监视接管目录里的网卡，只做包的搬运。
 
     let mut live: HashMap<String, Live> = HashMap::new();
     while !stop.load(Ordering::Relaxed) {
-        if let Err(err) = reconcile(&dir, &mut live) {
+        if let Err(err) = reconcile(&dir, &mut live, &overlay) {
             eprintln!("keel: {err:#}");
             let _ = io::stderr().flush();
         }
@@ -110,37 +112,110 @@ keel 常驻监视接管目录里的网卡，只做包的搬运。
     }
     live.clear();
     sweep_startup().context("remove keel routes")?;
+    let _ = fs::remove_file(sock);
     log("stopped");
     Ok(())
 }
 
-fn take_dir() -> Result<Option<PathBuf>> {
-    let mut args = env::args().skip(1);
-    let Some(cmd) = args.next() else {
-        return Ok(Some(PathBuf::from(config::DEFAULT_DIR)));
-    };
-    if cmd == "run" {
-        let Some(dir) = args.next() else {
-            return Ok(None);
-        };
-        if args.next().is_some() {
-            return Ok(None);
-        }
-        return Ok(Some(PathBuf::from(dir)));
-    }
-    Ok(None)
+enum Cmd {
+    Run(PathBuf),
+    Migrate(PathBuf),
+    Help,
 }
 
-fn reconcile(dir: &PathBuf, live: &mut HashMap<String, Live>) -> Result<()> {
+fn take_cmd() -> Result<Cmd> {
+    let mut args = env::args().skip(1);
+    let Some(cmd) = args.next() else {
+        return Ok(Cmd::Run(PathBuf::from(config::DEFAULT_DIR)));
+    };
+    match cmd.as_str() {
+        "run" => {
+            let Some(dir) = args.next() else {
+                return Ok(Cmd::Help);
+            };
+            if args.next().is_some() {
+                return Ok(Cmd::Help);
+            }
+            Ok(Cmd::Run(PathBuf::from(dir)))
+        }
+        "migrate" => {
+            let Some(dir) = args.next() else {
+                return Ok(Cmd::Help);
+            };
+            if args.next().is_some() {
+                return Ok(Cmd::Help);
+            }
+            Ok(Cmd::Migrate(PathBuf::from(dir)))
+        }
+        _ => Ok(Cmd::Help),
+    }
+}
+
+fn print_usage() {
+    eprintln!(
+        "\
+keel 常驻监视接管目录里的网卡，只做包的搬运。
+
+用法:
+  keel
+  keel run <接管目录>
+  keel migrate <接管目录>
+
+不带参数时监视 {dir}，交给 systemd 拉起。
+`keel run` 用在测试，或另一个网络命名空间里的那一份。
+`keel migrate` 把旧的行式文件转成 `<网卡>.toml`，原文改名为 `<网卡>.bak`。
+
+文件名是 `<网卡>.toml`。控制面是 unix socket：`/run/keel.sock`（或目录里的 `keel.sock`）。
+  LIST
+  MAP ADD <iface> tcp|udp <ext> <ip> <port>
+  MAP DEL <iface> tcp|udp <ext>
+
+策略路由使用优先级 20000-20999，路由协议号 200。",
+        dir = config::DEFAULT_DIR,
+    );
+}
+
+fn take_lock(dir: &Path) -> Result<File> {
+    let path = if dir == Path::new(config::DEFAULT_DIR) {
+        PathBuf::from("/run/keel.lock")
+    } else {
+        dir.join(".keel.lock")
+    };
+    if let Some(parent) = path.parent() {
+        fs::create_dir_all(parent).ok();
+    }
+    let file = OpenOptions::new()
+        .create(true)
+        .read(true)
+        .write(true)
+        .open(&path)
+        .with_context(|| format!("open {}", path.display()))?;
+    let rc = unsafe { libc::flock(file.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) };
+    if rc != 0 {
+        bail!("another keel is running ({})", path.display());
+    }
+    Ok(file)
+}
+
+fn reconcile(
+    dir: &PathBuf,
+    live: &mut HashMap<String, Live>,
+    overlay: &Mutex<Overlay>,
+) -> Result<()> {
     let specs = load_dir(dir)?;
+    let extra_all = overlay.lock().unwrap();
     let mut ready: HashMap<String, (IfaceSpec, link::LinkAddr)> = HashMap::new();
     let mut rule_inputs: Vec<(String, FromRule)> = Vec::new();
     let mut route_inputs: Vec<(String, OwnedRoute)> = Vec::new();
 
     for spec in specs {
-        match inspect(&spec.name)? {
-            Presence::Missing => {}
-            Presence::NoAddr { .. } | Presence::Ready(_) => {
+        match inspect(&spec.name) {
+            Err(err) => {
+                eprintln!("keel: skip {}: {err:#}", spec.name);
+                continue;
+            }
+            Ok(Presence::Missing) => {}
+            Ok(Presence::NoAddr { .. } | Presence::Ready(_)) => {
                 rule_inputs.extend(
                     spec.rules
                         .iter()
@@ -153,16 +228,20 @@ fn reconcile(dir: &PathBuf, live: &mut HashMap<String, Live>) -> Result<()> {
                         .cloned()
                         .map(|route| (spec.name.clone(), route)),
                 );
-                if let Presence::Ready(addr) = inspect(&spec.name)? {
-                    ready.insert(spec.name.clone(), (spec, addr));
+                match inspect(&spec.name) {
+                    Ok(Presence::Ready(addr)) => {
+                        ready.insert(spec.name.clone(), (spec, addr));
+                    }
+                    Ok(_) => {}
+                    Err(err) => eprintln!("keel: skip {}: {err:#}", spec.name),
                 }
             }
         }
     }
 
-    let rules: Vec<LiveRule> = assign_rules(&rule_inputs);
-    let routes = desired_routes(&route_inputs);
-    sync(&rules, &routes)?;
+    if let Err(err) = sync(&assign_rules(&rule_inputs), &desired_routes(&route_inputs)) {
+        eprintln!("keel: routes: {err:#}");
+    }
 
     let gone: Vec<String> = live
         .keys()
@@ -174,7 +253,16 @@ fn reconcile(dir: &PathBuf, live: &mut HashMap<String, Live>) -> Result<()> {
         log(format!("detached {name}"));
     }
 
-    for (name, (spec, addr)) in ready {
+    for (name, (spec, mut addr)) in ready {
+        if let AddrMode::Fixed(ip) = spec.addr {
+            addr.addr = ip;
+        }
+        addr.l3_off = match spec.l3 {
+            L3Mode::Ether => 14,
+            L3Mode::Raw => 0,
+            L3Mode::Auto => addr.l3_off,
+        };
+        let extra = extra_all.maps.get(&name).cloned().unwrap_or_default();
         let recreate = live
             .get(&name)
             .is_some_and(|item| item.l3_off != addr.l3_off);
@@ -183,48 +271,88 @@ fn reconcile(dir: &PathBuf, live: &mut HashMap<String, Live>) -> Result<()> {
             log(format!("detached {name}"));
         }
         if !live.contains_key(&name) {
-            let attached = Attached::open(&name, addr.l3_off)?;
-            live.insert(
-                name.clone(),
-                Live {
-                    addr: addr.addr,
-                    l3_off: addr.l3_off,
-                    gen: 0,
-                    maps: Vec::new(),
-                    attached,
-                    stats: [0; 4],
-                },
-            );
-            log(format!(
-                "attached {name} addr={} l3_off={}",
-                addr.addr, addr.l3_off
-            ));
+            match Attached::open(&name, addr.l3_off) {
+                Ok(attached) => {
+                    live.insert(
+                        name.clone(),
+                        Live {
+                            addr: addr.addr,
+                            l3_off: addr.l3_off,
+                            gen: 0,
+                            spec: spec.clone(),
+                            extra: Vec::new(),
+                            attached,
+                            stats: [0; 8],
+                        },
+                    );
+                    log(format!(
+                        "attached {name} addr={} l3_off={}",
+                        addr.addr, addr.l3_off
+                    ));
+                }
+                Err(err) => {
+                    eprintln!("keel: attach {name}: {err:#}");
+                    continue;
+                }
+            }
         }
         let item = live.get_mut(&name).context("live iface")?;
-        if item.addr != addr.addr || item.maps != spec.maps || item.gen == 0 {
+        let addr_changed = item.addr != addr.addr || item.gen == 0;
+        let need = addr_changed
+            || item.spec != spec
+            || item.extra != extra
+            || item.l3_off != addr.l3_off;
+        if addr_changed {
             item.gen = item.gen.wrapping_add(1).max(1);
+        }
+        if need {
+            if item.gen == 0 {
+                item.gen = 1;
+            }
             item.addr = addr.addr;
-            item.maps = spec.maps.clone();
-            item.attached
-                .configure(addr.addr, addr.l3_off, item.gen, &spec.maps)?;
+            item.spec = spec.clone();
+            item.extra = extra.clone();
+            if let Err(err) = item.attached.configure(
+                &spec,
+                addr.addr,
+                addr.addr6,
+                addr.l3_off,
+                item.gen,
+                &extra,
+            ) {
+                eprintln!("keel: config {name}: {err:#}");
+                continue;
+            }
             log(format!(
                 "config {name} addr={} gen={} maps={}",
                 addr.addr,
                 item.gen,
-                spec.maps.len()
+                spec.maps.len() + extra.len()
             ));
         }
+        let _ = item.attached.gc(now_ns(), &spec);
         if let Ok(stats) = item.attached.stats() {
             if stats != item.stats {
                 log(format!(
-                    "stats {name} snat={} dnat={} rev={} err={}",
-                    stats[0], stats[1], stats[2], stats[3]
+                    "stats {name} snat={} dnat={} rev={} drop={} err={} frag={} icmperr={} hairpin={}",
+                    stats[0], stats[1], stats[2], stats[3], stats[4], stats[5], stats[6], stats[7]
                 ));
                 item.stats = stats;
             }
         }
     }
     Ok(())
+}
+
+fn now_ns() -> u64 {
+    let mut ts = libc::timespec {
+        tv_sec: 0,
+        tv_nsec: 0,
+    };
+    unsafe {
+        libc::clock_gettime(libc::CLOCK_MONOTONIC, &mut ts);
+    }
+    ts.tv_sec as u64 * 1_000_000_000 + ts.tv_nsec as u64
 }
 
 fn log(line: impl AsRef<str>) {

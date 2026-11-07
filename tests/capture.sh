@@ -269,9 +269,16 @@ reset_lab
 client_veth
 uplink ka-hw ka-wan 10.51.0.2 10.51.0.1
 ns ka-rt ip route add default via 10.51.0.2
-cat >"$DIR/ka-wan" <<'EOF'
-map tcp 18080 10.1.0.2 80
-map udp 9000 10.1.0.2 9000
+cat >"$DIR/ka-wan.toml" <<'EOF'
+[[map]]
+proto = "tcp"
+ext = "18080"
+dst = "10.1.0.2:80"
+
+[[map]]
+proto = "udp"
+ext = "9000"
+dst = "10.1.0.2:9000"
 EOF
 ip netns exec ka-rt "$KEEL" run "$DIR" >"$LOG" 2>&1 &
 KEEL_PID=$!
@@ -290,9 +297,16 @@ reset_lab
 client_bridge
 uplink ka-hb ka-wan 10.50.0.2 10.50.0.1
 ns ka-rt ip route add default via 10.50.0.2
-cat >"$DIR/ka-wan" <<'EOF'
-map tcp 18080 10.1.0.2 80
-map udp 9000 10.1.0.2 9000
+cat >"$DIR/ka-wan.toml" <<'EOF'
+[[map]]
+proto = "tcp"
+ext = "18080"
+dst = "10.1.0.2:80"
+
+[[map]]
+proto = "udp"
+ext = "9000"
+dst = "10.1.0.2:9000"
 EOF
 ip netns exec ka-rt "$KEEL" run "$DIR" >"$LOG" 2>&1 &
 KEEL_PID=$!
@@ -340,11 +354,25 @@ ns ka-rt ip link set k-tun up
 ns ka-rt ip route add default via 10.52.0.2 dev k-tun
 ip route replace 10.52.0.1/32 via 10.53.0.1 dev ka-ht
 nft add rule ip keeltest post oifname "eth0" ip saddr 10.52.0.1 masquerade
-cat >"$DIR/k-tun" <<'EOF'
-map tcp 18080 10.1.0.2 80
-map udp 9000 10.1.0.2 9000
-from 10.1.0.0/24 table 110
-route 0.0.0.0/0 via 10.52.0.2 table 110
+cat >"$DIR/k-tun.toml" <<'EOF'
+[[map]]
+proto = "tcp"
+ext = "18080"
+dst = "10.1.0.2:80"
+
+[[map]]
+proto = "udp"
+ext = "9000"
+dst = "10.1.0.2:9000"
+
+[[rule]]
+from = "10.1.0.0/24"
+table = 110
+
+[[route]]
+dst = "0.0.0.0/0"
+via = "10.52.0.2"
+table = 110
 EOF
 ip netns exec ka-rt "$KEEL" run "$DIR" >"$LOG" 2>&1 &
 KEEL_PID=$!

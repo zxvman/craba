@@ -51,27 +51,47 @@ sudo systemctl stop keel
 
 ```bash
 sudo keel run /tmp/keel
+sudo keel migrate /etc/keel
 ```
 
 ### 写文件
 
-一个文件对应一块网卡，文件名就是网卡名。这里只接管出口 `enp2s0`，不要建 `br-svc` 这个文件。daemon 已经在跑，把文件放进 `/etc/keel` 即可，不用再启动一次。
+一个文件对应一块网卡，文件名是 `<网卡>.toml`。这里只接管出口 `enp2s0`，不要建 `br-svc.toml`。daemon 已经在跑，把文件放进 `/etc/keel` 即可，不用再启动一次。
+
+旧的无扩展名文件不会加载。目录里如果还有这种文件，跑一次：
 
 ```bash
-sudo tee /etc/keel/enp2s0 >/dev/null <<'EOF'
-map tcp 8080 10.10.10.20 80
-map tcp 2283 10.10.10.10 2283
-map tcp 8096 10.10.10.7 8096
+sudo keel migrate /etc/keel
+```
+
+会写出 `<网卡>.toml`，原文改名为 `<网卡>.bak`。
+
+```bash
+sudo tee /etc/keel/enp2s0.toml >/dev/null <<'EOF'
+[[map]]
+proto = "tcp"
+ext = "8080"
+dst = "10.10.10.20:80"
+
+[[map]]
+proto = "tcp"
+ext = "2283"
+dst = "10.10.10.10:2283"
+
+[[map]]
+proto = "tcp"
+ext = "8096"
+dst = "10.10.10.7:8096"
 EOF
 ```
 
-这三行是：
+这三段是：
 
 - 连到 `192.168.5.15:8080` 的 TCP，送到 nextcloud 的 `10.10.10.20:80`。对外不用 80，容器里面仍是 80。
 - `192.168.5.15:2283` 送到 immich 的 `10.10.10.10:2283`。
 - `192.168.5.15:8096` 送到 jellyfin 的 `10.10.10.7:8096`。
 
-不要写 `map tcp 80`，也不要写 `map tcp 22`。80 不拿来做这台机器的入口，22 是 SSH。
+不要把 `ext` 写成 `80` 或 `22`。80 不拿来做这台机器的入口，22 是 SSH。
 
 出口地址不用写。keel 自己读 `enp2s0` 上现有的 `192.168.5.15`。
 
@@ -96,7 +116,7 @@ nextcloud 会核对 Host。`192.168.5.15:8080` 要写进它的 `trusted_domains`
 
 容器里 `ping 223.5.5.5` 能通。桥上看到的是容器桥地址，网上看到的是 `192.168.5.15`。
 
-删掉 `/etc/keel/enp2s0`，这块网卡上的改写就卸掉。daemon 继续跑，下一次把文件放回去会再挂上。
+删掉 `/etc/keel/enp2s0.toml`，这块网卡上的改写就卸掉。daemon 继续跑，下一次把文件放回去会再挂上。
 
 ### VPN 在另一个网络命名空间
 
@@ -104,8 +124,11 @@ nextcloud 会核对 Host。`192.168.5.15:8080` 要写进它的 `trusted_domains`
 
 ```bash
 sudo mkdir -p /etc/keel/vpn
-sudo tee /etc/keel/vpn/wg0 >/dev/null <<'EOF'
-map tcp 8080 10.10.10.20 80
+sudo tee /etc/keel/vpn/wg0.toml >/dev/null <<'EOF'
+[[map]]
+proto = "tcp"
+ext = "8080"
+dst = "10.10.10.20:80"
 EOF
 sudo install -m 644 systemd/keel@.service /etc/systemd/system/keel@.service
 sudo systemctl daemon-reload
@@ -133,26 +156,58 @@ sudo systemctl enable --now keel@vpn
 nextcloud 的应答离开 enp2s0 时，源地址改回 192.168.5.15，源端口改回 8080
 ```
 
-这台机器自己发出的包不改，所以 SSH 还在。不要写 `map tcp 22 ...`。
+这台机器自己发出的包不改，所以 SSH 还在。不要映射 `ext = "22"`。
 
 ### 再加一条
 
-文件里再写一行就行，不用重启。daemon 重读后，日志里的 `maps=` 变成新的行数。删掉一行，这一条转发就没了。两个容器出去的包，源地址都改成 `192.168.5.15`。
+文件里再加一段 `[[map]]` 就行，不用重启。daemon 重读后，日志里的 `maps=` 变成新的条数。删掉一段，这一条转发就没了。两个容器出去的包，源地址都改成 `192.168.5.15`。
 
 ### 只上外网，不发布端口
 
 文件可以是空的。daemon 在跑的时候：
 
 ```bash
-sudo touch /etc/keel/enp2s0
+sudo touch /etc/keel/enp2s0.toml
 ```
 
 容器能访问外网。外面没有 `8080` 这种入口。
 
-UDP 同样写一行，比如把外面的 `9000` 送到容器的 `9000`：
+UDP 同样写一段，比如把外面的 `9000` 送到容器的 `9000`：
 
-```text
-map udp 9000 10.10.10.20 9000
+```toml
+[[map]]
+proto = "udp"
+ext = "9000"
+dst = "10.10.10.20:9000"
+```
+
+只伪装某几段、或内网互访不要改写：
+
+```toml
+[nat]
+masquerade = true
+masq_from = ["10.10.10.0/24"]
+nomask_to = ["10.0.0.0/8", "172.16.0.0/12", "192.168.0.0/16"]
+```
+
+过滤只作用于转发流量。DNAT 命中和已经建立的连接直接放行：
+
+```toml
+[policy]
+egress = "allow"
+ingress = "deny"
+
+[[filter]]
+action = "allow"
+dir = "ingress"
+from = "192.168.5.0/24"
+to = "10.10.10.0/24"
+```
+
+运行时加一条映射（文件仍是基线，进程退出后 overlay 消失）：
+
+```bash
+echo 'MAP ADD enp2s0 tcp 18080 10.10.10.20 80' | sudo socat - UNIX-CONNECT:/run/keel.sock
 ```
 
 ### 日志
@@ -169,15 +224,33 @@ keel: stats enp2s0 snat=2 dnat=1 rev=3 err=0
 
 只有某一段来源必须走另一张表时才加。例如 `10.20.20.0/24` 查表 `110`，这张表的默认路由从 `enp2s0` 经 `192.168.5.1` 出去。还是写在 `enp2s0` 这个文件里：
 
-```text
-map tcp 8080 10.10.10.20 80
-from 10.20.20.0/24 table 110
-route 0.0.0.0/0 via 192.168.5.1 table 110
+```toml
+[[map]]
+proto = "tcp"
+ext = "8080"
+dst = "10.10.10.20:80"
+
+[[rule]]
+from = "10.20.20.0/24"
+table = 110
+
+[[route]]
+dst = "0.0.0.0/0"
+via = "192.168.5.1"
+table = 110
 ```
 
 `from` 变成 `ip rule`，优先级从 20000 起。`route` 变成协议号 200 的路由。进程退出或文件删掉后，只删这些。表号不要用 0 和 253–255。网段要写网络地址，`10.20.20.0/24` 可以，`10.20.20.2/24` 不行。
 
 `#` 后面到行尾是注释。keel 大约每 500 毫秒重读目录。网卡还没出现就先跳过；网卡在但还没有 IPv4 时，路由会装上，包改写要等地址出现。
+
+## 和主机防火墙的关系
+
+TC ingress 早于 netfilter PREROUTING，主机防火墙看到的入站包已经是 DNAT 之后的内网地址。TC egress 晚于 POSTROUTING，主机 netfilter 看到的还是 NAT 前的内网源地址。keel 的连接状态不在 nf_conntrack 里。`rp_filter`、conntrack helper、按外部地址写的 nft 规则，行为会和 iptables NAT 不一样。
+
+本机自己发出的包（`ingress_ifindex == 0`，或 `bpf_fib_lookup` 判定非转发）不改写。SSH 还在。
+
+每块出口一份 conntrack。两块网卡之间不共享，避免一份 BPF 对象绑两块出口。
 
 ## 构建
 
