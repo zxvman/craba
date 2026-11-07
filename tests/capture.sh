@@ -2,15 +2,15 @@
 # Show both sides of one flow with tcpdump: the client netns and the exit link.
 set -euo pipefail
 
-KEEL=${KEEL:?set KEEL to the keel binary}
+CRABA=${CRABA:?set CRABA to the craba binary}
 ROOT=$(cd "$(dirname "$0")" && pwd)
 WAN_IP=${WAN_IP:-223.5.5.5}
-WORKDIR=$(mktemp -d /tmp/keel-capture.XXXXXX)
+WORKDIR=$(mktemp -d /tmp/craba-capture.XXXXXX)
 DIR="$WORKDIR/takeover"
-LOG="$WORKDIR/keel.log"
+LOG="$WORKDIR/craba.log"
 mkdir -p "$DIR"
 FAILS=0
-KEEL_PID=
+CRABA_PID=
 HTTP_PID=
 UDP_PID=
 RELAY_PID=
@@ -36,7 +36,7 @@ cleanup() {
     for pid in "${DUMPS[@]:-}"; do
         kill -INT "$pid" 2>/dev/null || true
     done
-    kill_tree "${KEEL_PID:-}"
+    kill_tree "${CRABA_PID:-}"
     kill_tree "${HTTP_PID:-}"
     kill_tree "${UDP_PID:-}"
     kill_tree "${RELAY_PID:-}"
@@ -46,7 +46,7 @@ cleanup() {
     ip link del ka-hb 2>/dev/null
     ip link del ka-ht 2>/dev/null
     ip route del 10.52.0.1/32 2>/dev/null
-    nft delete table ip keeltest 2>/dev/null
+    nft delete table ip crabatest 2>/dev/null
     rm -rf "$WORKDIR"
 }
 trap cleanup EXIT
@@ -56,12 +56,12 @@ ip netns del ka-rt 2>/dev/null || true
 ip link del ka-hw 2>/dev/null || true
 ip link del ka-hb 2>/dev/null || true
 ip link del ka-ht 2>/dev/null || true
-nft delete table ip keeltest 2>/dev/null || true
+nft delete table ip crabatest 2>/dev/null || true
 ip route | grep -q 'default via 192.168.5.1 dev eth0'
 command -v tcpdump >/dev/null
 
-nft add table ip keeltest
-nft add chain ip keeltest post '{ type nat hook postrouting priority 100; policy accept; }'
+nft add table ip crabatest
+nft add chain ip crabatest post '{ type nat hook postrouting priority 100; policy accept; }'
 
 reset_lab() {
     local pid
@@ -69,11 +69,11 @@ reset_lab() {
         kill -INT "$pid" 2>/dev/null || true
     done
     DUMPS=()
-    kill_tree "${KEEL_PID:-}"
+    kill_tree "${CRABA_PID:-}"
     kill_tree "${HTTP_PID:-}"
     kill_tree "${UDP_PID:-}"
     kill_tree "${RELAY_PID:-}"
-    KEEL_PID=
+    CRABA_PID=
     HTTP_PID=
     UDP_PID=
     RELAY_PID=
@@ -107,7 +107,7 @@ uplink() {
     ns ka-rt ip addr add "$rt_ip/24" dev "$rt_if"
     ns ka-rt ip link set "$rt_if" up
     ns ka-rt sysctl -qw "net.ipv4.conf.${rt_if}.rp_filter=0"
-    nft add rule ip keeltest post oifname "eth0" ip saddr "$rt_ip" masquerade
+    nft add rule ip crabatest post oifname "eth0" ip saddr "$rt_ip" masquerade
 }
 
 client_veth() {
@@ -145,8 +145,8 @@ wait_log() {
         if grep -q "$needle" "$LOG"; then
             return 0
         fi
-        if ! kill -0 "$KEEL_PID" 2>/dev/null; then
-            echo "keel exited"
+        if ! kill -0 "$CRABA_PID" 2>/dev/null; then
+            echo "craba exited"
             cat "$LOG"
             return 1
         fi
@@ -163,7 +163,7 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
 class Handler(BaseHTTPRequestHandler):
     def do_GET(self):
-        body = b"keel-ok\n"
+        body = b"craba-ok\n"
         self.send_response(200)
         self.send_header("Content-Length", str(len(body)))
         self.end_headers()
@@ -280,8 +280,8 @@ proto = "udp"
 ext = "9000"
 dst = "10.1.0.2:9000"
 EOF
-ip netns exec ka-rt "$KEEL" run "$DIR" >"$LOG" 2>&1 &
-KEEL_PID=$!
+ip netns exec ka-rt "$CRABA" run "$DIR" >"$LOG" 2>&1 &
+CRABA_PID=$!
 wait_log "config ka-wan addr=10.51.0.1 gen=1 maps=2"
 start_services
 sleep 0.3
@@ -308,8 +308,8 @@ proto = "udp"
 ext = "9000"
 dst = "10.1.0.2:9000"
 EOF
-ip netns exec ka-rt "$KEEL" run "$DIR" >"$LOG" 2>&1 &
-KEEL_PID=$!
+ip netns exec ka-rt "$CRABA" run "$DIR" >"$LOG" 2>&1 &
+CRABA_PID=$!
 wait_log "config ka-wan addr=10.50.0.1 gen=1 maps=2"
 start_services
 sleep 0.3
@@ -332,9 +332,9 @@ sysctl -qw net.ipv4.conf.ka-ht.forwarding=1
 ns ka-rt ip addr add 10.53.0.1/24 dev ka-rl
 ns ka-rt ip link set ka-rl up
 ns ka-rt sysctl -qw net.ipv4.conf.ka-rl.rp_filter=0
-ns ka-rt nft add table ip keelraw
-ns ka-rt nft add chain ip keelraw pre '{ type filter hook prerouting priority -300; policy accept; }'
-ns ka-rt nft add rule ip keelraw pre iifname ka-rl ip daddr 10.52.0.1 drop
+ns ka-rt nft add table ip crabaraw
+ns ka-rt nft add chain ip crabaraw pre '{ type filter hook prerouting priority -300; policy accept; }'
+ns ka-rt nft add rule ip crabaraw pre iifname ka-rl ip daddr 10.52.0.1 drop
 HOST_MAC=$(cat /sys/class/net/ka-ht/address)
 ns ka-rt python3 "$ROOT/tun_relay.py" k-tun ka-rl "$HOST_MAC" 10.52.0.1 >"$WORKDIR/relay.log" 2>&1 &
 RELAY_PID=$!
@@ -353,7 +353,7 @@ ns ka-rt ip addr add 10.52.0.1 peer 10.52.0.2 dev k-tun
 ns ka-rt ip link set k-tun up
 ns ka-rt ip route add default via 10.52.0.2 dev k-tun
 ip route replace 10.52.0.1/32 via 10.53.0.1 dev ka-ht
-nft add rule ip keeltest post oifname "eth0" ip saddr 10.52.0.1 masquerade
+nft add rule ip crabatest post oifname "eth0" ip saddr 10.52.0.1 masquerade
 cat >"$DIR/k-tun.toml" <<'EOF'
 [[map]]
 proto = "tcp"
@@ -374,8 +374,8 @@ dst = "0.0.0.0/0"
 via = "10.52.0.2"
 table = 110
 EOF
-ip netns exec ka-rt "$KEEL" run "$DIR" >"$LOG" 2>&1 &
-KEEL_PID=$!
+ip netns exec ka-rt "$CRABA" run "$DIR" >"$LOG" 2>&1 &
+CRABA_PID=$!
 wait_log "config k-tun addr=10.52.0.1 gen=1 maps=2"
 start_services
 sleep 0.3

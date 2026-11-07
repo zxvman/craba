@@ -9,7 +9,7 @@ use aya::{Ebpf, Pod};
 
 use crate::config::{raw_ip, raw_port, Cidr4, CompiledFilter, IfaceSpec, PortMap, PortMap6};
 
-const BPF_OBJ: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/keel.bpf.o"));
+const BPF_OBJ: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/craba.bpf.o"));
 
 const F_MASQ: u32 = 1;
 const F_EGRESS_DENY: u32 = 2;
@@ -126,15 +126,15 @@ impl Attached {
         if let Err(err) = qdisc_add_clsact(iface) {
             let text = err.to_string();
             if !text.to_lowercase().contains("exist") {
-                eprintln!("keel: clsact {iface}: {err}");
+                eprintln!("craba: clsact {iface}: {err}");
             }
         }
         let aligned = BPF_OBJ.to_vec();
         let mut bpf = Ebpf::load(&aligned).map_err(|err| anyhow::anyhow!("{err:?}"))?;
         let (egress_name, ingress_name) = if l3_off == 0 {
-            ("keel_egress_l3", "keel_ingress_l3")
+            ("craba_egress_l3", "craba_ingress_l3")
         } else {
-            ("keel_egress_eth", "keel_ingress_eth")
+            ("craba_egress_eth", "craba_ingress_eth")
         };
         let egress = load_attach(&mut bpf, egress_name, iface, TcAttachType::Egress)?;
         let ingress = load_attach(&mut bpf, ingress_name, iface, TcAttachType::Ingress)?;

@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Hold a tun device open and answer one ICMP echo so keel's L3 NAT can be checked."""
+"""Hold a tun device open and answer one ICMP echo so craba's L3 NAT can be checked."""
 
 import os
 import select

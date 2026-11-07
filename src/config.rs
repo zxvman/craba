@@ -7,7 +7,7 @@ use serde::Deserialize;
 
 pub const RULE_PREF_BASE: u32 = 20000;
 pub const RULE_PREF_END: u32 = 20999;
-pub const DEFAULT_DIR: &str = "/etc/keel";
+pub const DEFAULT_DIR: &str = "/etc/craba";
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct PortMap {
@@ -313,7 +313,7 @@ pub fn load_dir(dir: &Path) -> Result<Vec<IfaceSpec>> {
         if let Some(iface) = name.strip_suffix(".toml") {
             match load_toml_file(iface, &path) {
                 Ok(spec) => specs.push(spec),
-                Err(err) => eprintln!("keel: skip {name}: {err:#}"),
+                Err(err) => eprintln!("craba: skip {name}: {err:#}"),
             }
             continue;
         }
@@ -321,7 +321,7 @@ pub fn load_dir(dir: &Path) -> Result<Vec<IfaceSpec>> {
             continue;
         }
         eprintln!(
-            "keel: skip {name}: old line file, run `keel migrate {}`",
+            "craba: skip {name}: old line file, run `craba migrate {}`",
             dir.display()
         );
     }
@@ -549,7 +549,7 @@ pub fn migrate_dir(dir: &Path) -> Result<usize> {
         let spec = parse_legacy(name, &text)?;
         let toml_path = dir.join(format!("{name}.toml"));
         if toml_path.exists() {
-            eprintln!("keel: skip {name}: {} already exists", toml_path.display());
+            eprintln!("craba: skip {name}: {} already exists", toml_path.display());
             continue;
         }
         let body = spec_to_toml(&spec);
@@ -557,7 +557,7 @@ pub fn migrate_dir(dir: &Path) -> Result<usize> {
         let bak = dir.join(format!("{name}.bak"));
         fs::rename(&path, &bak).with_context(|| format!("rename {} to .bak", path.display()))?;
         eprintln!(
-            "keel: migrated {name} -> {} (kept {})",
+            "craba: migrated {name} -> {} (kept {})",
             toml_path.display(),
             bak.display()
         );
@@ -861,7 +861,7 @@ dst = "10.1.0.2:80-82"
 
     #[test]
     fn load_dir_skips_old_files_and_reads_toml() {
-        let dir = std::env::temp_dir().join(format!("keel-cfg-{}", std::process::id()));
+        let dir = std::env::temp_dir().join(format!("craba-cfg-{}", std::process::id()));
         let _ = fs::remove_dir_all(&dir);
         fs::create_dir_all(&dir).unwrap();
         fs::write(dir.join("r-wan.toml"), SAMPLE).unwrap();
@@ -877,7 +877,7 @@ dst = "10.1.0.2:80-82"
 
     #[test]
     fn migrate_rewrites_old_files() {
-        let dir = std::env::temp_dir().join(format!("keel-mig-{}", std::process::id()));
+        let dir = std::env::temp_dir().join(format!("craba-mig-{}", std::process::id()));
         let _ = fs::remove_dir_all(&dir);
         fs::create_dir_all(&dir).unwrap();
         fs::write(

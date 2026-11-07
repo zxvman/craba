@@ -39,7 +39,7 @@ struct Live {
 
 fn main() -> ExitCode {
     if let Err(err) = run() {
-        eprintln!("keel: {err:#}");
+        eprintln!("craba: {err:#}");
         return ExitCode::from(1);
     }
     ExitCode::SUCCESS
@@ -54,7 +54,7 @@ fn run() -> Result<()> {
     if let Cmd::Migrate(dir) = cmd {
         let n = migrate_dir(&dir)?;
         if n == 0 {
-            eprintln!("keel: nothing to migrate in {}", dir.display());
+            eprintln!("craba: nothing to migrate in {}", dir.display());
         }
         return Ok(());
     }
@@ -69,18 +69,18 @@ fn run() -> Result<()> {
     signal_hook::flag::register(signal_hook::consts::SIGTERM, Arc::clone(&stop))?;
     signal_hook::flag::register(signal_hook::consts::SIGINT, Arc::clone(&stop))?;
 
-    sweep_startup().context("sweep leftover keel routes")?;
+    sweep_startup().context("sweep leftover craba routes")?;
     let overlay = Arc::new(Mutex::new(Overlay::default()));
     let sock = control::sock_path(&dir);
     if let Err(err) = control::spawn(sock.clone(), Arc::clone(&overlay)) {
-        eprintln!("keel: control socket off: {err:#}");
+        eprintln!("craba: control socket off: {err:#}");
     } else {
         log(format!("control {}", sock.display()));
     }
     let mut wake = match watch::Watch::open(&dir) {
         Ok(watch) => Some(watch),
         Err(err) => {
-            eprintln!("keel: watch off: {err:#}");
+            eprintln!("craba: watch off: {err:#}");
             None
         }
     };
@@ -90,7 +90,7 @@ fn run() -> Result<()> {
     let mut live: HashMap<String, Live> = HashMap::new();
     while !stop.load(Ordering::Relaxed) {
         if let Err(err) = reconcile(&dir, &mut live, &overlay) {
-            eprintln!("keel: {err:#}");
+            eprintln!("craba: {err:#}");
             let _ = io::stderr().flush();
         }
         if stop.load(Ordering::Relaxed) {
@@ -98,7 +98,7 @@ fn run() -> Result<()> {
         }
         if let Some(watch) = wake.as_mut() {
             if let Err(err) = watch.wait(Duration::from_millis(500)) {
-                eprintln!("keel: watch: {err:#}");
+                eprintln!("craba: watch: {err:#}");
                 wake = None;
             }
         } else {
@@ -111,7 +111,7 @@ fn run() -> Result<()> {
         }
     }
     live.clear();
-    sweep_startup().context("remove keel routes")?;
+    sweep_startup().context("remove craba routes")?;
     let _ = fs::remove_file(sock);
     log("stopped");
     Ok(())
@@ -154,18 +154,18 @@ fn take_cmd() -> Result<Cmd> {
 fn print_usage() {
     eprintln!(
         "\
-keel 常驻监视接管目录里的网卡，只做包的搬运。
+craba 常驻监视接管目录里的网卡，只做包的搬运。
 
 用法:
-  keel
-  keel run <接管目录>
-  keel migrate <接管目录>
+  craba
+  craba run <接管目录>
+  craba migrate <接管目录>
 
 不带参数时监视 {dir}，交给 systemd 拉起。
-`keel run` 用在测试，或另一个网络命名空间里的那一份。
-`keel migrate` 把旧的行式文件转成 `<网卡>.toml`，原文改名为 `<网卡>.bak`。
+`craba run` 用在测试，或另一个网络命名空间里的那一份。
+`craba migrate` 把旧的行式文件转成 `<网卡>.toml`，原文改名为 `<网卡>.bak`。
 
-文件名是 `<网卡>.toml`。控制面是 unix socket：`/run/keel.sock`（或目录里的 `keel.sock`）。
+文件名是 `<网卡>.toml`。控制面是 unix socket：`/run/craba.sock`（或目录里的 `craba.sock`）。
   LIST
   MAP ADD <iface> tcp|udp <ext> <ip> <port>
   MAP DEL <iface> tcp|udp <ext>
@@ -177,9 +177,9 @@ keel 常驻监视接管目录里的网卡，只做包的搬运。
 
 fn take_lock(dir: &Path) -> Result<File> {
     let path = if dir == Path::new(config::DEFAULT_DIR) {
-        PathBuf::from("/run/keel.lock")
+        PathBuf::from("/run/craba.lock")
     } else {
-        dir.join(".keel.lock")
+        dir.join(".craba.lock")
     };
     if let Some(parent) = path.parent() {
         fs::create_dir_all(parent).ok();
@@ -192,7 +192,7 @@ fn take_lock(dir: &Path) -> Result<File> {
         .with_context(|| format!("open {}", path.display()))?;
     let rc = unsafe { libc::flock(file.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) };
     if rc != 0 {
-        bail!("another keel is running ({})", path.display());
+        bail!("another craba is running ({})", path.display());
     }
     Ok(file)
 }
@@ -211,7 +211,7 @@ fn reconcile(
     for spec in specs {
         match inspect(&spec.name) {
             Err(err) => {
-                eprintln!("keel: skip {}: {err:#}", spec.name);
+                eprintln!("craba: skip {}: {err:#}", spec.name);
                 continue;
             }
             Ok(Presence::Missing) => {}
@@ -233,14 +233,14 @@ fn reconcile(
                         ready.insert(spec.name.clone(), (spec, addr));
                     }
                     Ok(_) => {}
-                    Err(err) => eprintln!("keel: skip {}: {err:#}", spec.name),
+                    Err(err) => eprintln!("craba: skip {}: {err:#}", spec.name),
                 }
             }
         }
     }
 
     if let Err(err) = sync(&assign_rules(&rule_inputs), &desired_routes(&route_inputs)) {
-        eprintln!("keel: routes: {err:#}");
+        eprintln!("craba: routes: {err:#}");
     }
 
     let gone: Vec<String> = live
@@ -291,7 +291,7 @@ fn reconcile(
                     ));
                 }
                 Err(err) => {
-                    eprintln!("keel: attach {name}: {err:#}");
+                    eprintln!("craba: attach {name}: {err:#}");
                     continue;
                 }
             }
@@ -320,7 +320,7 @@ fn reconcile(
                 item.gen,
                 &extra,
             ) {
-                eprintln!("keel: config {name}: {err:#}");
+                eprintln!("craba: config {name}: {err:#}");
                 continue;
             }
             log(format!(
@@ -356,6 +356,6 @@ fn now_ns() -> u64 {
 }
 
 fn log(line: impl AsRef<str>) {
-    eprintln!("keel: {}", line.as_ref());
+    eprintln!("craba: {}", line.as_ref());
     let _ = io::stderr().flush();
 }

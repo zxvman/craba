@@ -79,6 +79,19 @@ dependencies = [
 ]
 
 [[package]]
+name = "craba"
+version = "0.1.0"
+dependencies = [
+ "anyhow",
+ "aya",
+ "libc",
+ "serde",
+ "serde_json",
+ "signal-hook",
+ "toml",
+]
+
+[[package]]
 name = "crc32fast"
 version = "1.5.4"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -141,19 +154,6 @@ name = "itoa"
 version = "1.0.18"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "8f42a60cbdf9a97f5d2305f08a87dc4e09308d1276d28c869c684d7777685682"
-
-[[package]]
-name = "keel"
-version = "0.1.0"
-dependencies = [
- "anyhow",
- "aya",
- "libc",
- "serde",
- "serde_json",
- "signal-hook",
- "toml",
-]
 
 [[package]]
 name = "libc"

@@ -1,10 +1,10 @@
-# keel 改进计划
+# craba 改进计划
 
 本文把前期设计评审和配置文件设计合并成一份可执行的计划。配置格式一步到位迁移到 TOML，不再保留行式 DSL（旧文件给出告警与迁移命令）。
 
 ## 0. 背景与目标
 
-keel 的定位：给容器和虚拟机做 Linux 上的 NAT 与包过滤底座，**不进入主机 netfilter**，从而不与主机防火墙（iptables/nftables）争抢表和规则。
+craba 的定位：给容器和虚拟机做 Linux 上的 NAT 与包过滤底座，**不进入主机 netfilter**，从而不与主机防火墙（iptables/nftables）争抢表和规则。
 
 已经做对的部分：
 
@@ -43,7 +43,7 @@ keel 的定位：给容器和虚拟机做 Linux 上的 NAT 与包过滤底座，
 
 ### P0 — 会实际出错
 
-1. **ICMP id 串流**（`bpf/keel.bpf.c:300` 附近）
+1. **ICMP id 串流**（`bpf/craba.bpf.c:300` 附近）
    反向 key 是 `(远端IP, ext_ip, id, id, icmp)`。两个容器同时 ping 同一目标且 id 相同时，反查项互相覆盖，回包送错主机。需要为 echo 分配唯一外部 id 并映射回来（参考 landscape 的 `napt_icmp_ids`）。
 
 2. **ICMP 差错报文未处理**
@@ -94,7 +94,7 @@ keel 的定位：给容器和虚拟机做 Linux 上的 NAT 与包过滤底座，
 - 彻底使用 TOML，删除行式 DSL 解析器。
 - 文件名规则：`<iface>.toml`，去掉尾部 `.toml` 得到网卡名。网卡名可含 `.`（如 `eth0.100`），按“去最后一个 `.toml`”拆分。
 - 一份文件对应一块出口网卡；文件存在即启用，删除即卸载。
-- `keel@<ns>` 仍读取 `/etc/keel/<ns>/`，子目录在默认路径下忽略。
+- `craba@<ns>` 仍读取 `/etc/craba/<ns>/`，子目录在默认路径下忽略。
 - 隐藏文件（`.` 开头）忽略。
 - 旧的无扩展名文件：检测到即打印告警 + 迁移提示，不加载（一步迁移，行为明确）。
 
@@ -103,7 +103,7 @@ keel 的定位：给容器和虚拟机做 Linux 上的 NAT 与包过滤底座，
 ### 3.2 完整示例
 
 ```toml
-# /etc/keel/enp2s0.toml
+# /etc/craba/enp2s0.toml
 
 version = 1
 
@@ -274,7 +274,7 @@ via = "192.168.5.1"
 table = 110
 ```
 
-建议加子命令 `keel migrate <dir>`：读取旧行式文件，输出 `<iface>.toml`，原文件改名为 `<iface>.bak`。迁移期加载器检测到无扩展名文件时打印上述提示并跳过。
+建议加子命令 `craba migrate <dir>`：读取旧行式文件，输出 `<iface>.toml`，原文件改名为 `<iface>.bak`。迁移期加载器检测到无扩展名文件时打印上述提示并跳过。
 
 ### 3.6 Rust 数据结构
 
@@ -407,7 +407,7 @@ pub struct OwnedRoute {
 
 - [x] 引入 `serde` + `toml`，实现 `IfaceConfig` 与校验。
 - [x] 文件名改为 `<iface>.toml`，兼容旧名告警。
-- [x] `keel migrate <dir>` 子命令。
+- [x] `craba migrate <dir>` 子命令。
 - [x] 重写 `config.rs` 单元测试，覆盖合法/非法样例。
 - [x] 更新 README、systemd 文档、`tests/*.sh` 改用 TOML。
 - 验收：现有三套测试用 TOML 配置全绿，行为不变。
@@ -456,7 +456,7 @@ TC 钩子顺序（影响“不扰乱防火墙”的预期）：
 
 - **ingress TC 早于 netfilter PREROUTING**：主机防火墙看到的是已 DNAT 成内网地址的入站包。
 - **egress TC 晚于 POSTROUTING**：主机 netfilter 看到的是 NAT 前的内网源地址。
-- netfilter conntrack 里没有 keel 的 NAT 状态，线上地址与 conntrack 记录不一致。
+- netfilter conntrack 里没有 craba 的 NAT 状态，线上地址与 conntrack 记录不一致。
 - `rp_filter`、conntrack helper、基于外部地址的防火墙规则行为会与 iptables NAT 不同。
 
 建议在 README 单列一节说明，并评估对 de-NAT 转发流设置 `notrack` 或打标，避免被主机 conntrack/规则误伤。
@@ -467,7 +467,7 @@ TC 钩子顺序（影响“不扰乱防火墙”的预期）：
 
 | 风险 | 缓解 |
 | --- | --- |
-| TOML 迁移破坏现有部署 | `keel migrate` + 兼容告警 + M0 行为不变验收 |
+| TOML 迁移破坏现有部署 | `craba migrate` + 兼容告警 + M0 行为不变验收 |
 | LPM 策略 map 在旧内核不可用 | 目标内核 ≥ 5.x，加载时探测并回退到 hash 精确匹配 |
 | conntrack 容量/超时引入回归 | 先保持 LRU，只加时间戳与用户态 GC，分阶段替换 |
 | BPF 改动难以回归 | 每阶段补 netns 测试，保留真实外网与抓包测试 |

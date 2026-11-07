@@ -28,7 +28,7 @@ pub fn spawn(sock: PathBuf, overlay: Arc<Mutex<Overlay>>) -> Result<()> {
             let overlay = Arc::clone(&overlay);
             thread::spawn(move || {
                 if let Err(err) = handle(stream, &overlay) {
-                    eprintln!("keel: control: {err:#}");
+                    eprintln!("craba: control: {err:#}");
                 }
             });
         }
@@ -38,9 +38,9 @@ pub fn spawn(sock: PathBuf, overlay: Arc<Mutex<Overlay>>) -> Result<()> {
 
 pub fn sock_path(dir: &Path) -> PathBuf {
     if dir == Path::new(crate::config::DEFAULT_DIR) {
-        PathBuf::from("/run/keel.sock")
+        PathBuf::from("/run/craba.sock")
     } else {
-        dir.join("keel.sock")
+        dir.join("craba.sock")
     }
 }
 

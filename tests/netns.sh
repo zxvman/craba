@@ -1,12 +1,12 @@
 #!/bin/bash
-# Exercise keel inside its own router netns: masquerade, port map, policy route, tun, detach.
+# Exercise craba inside its own router netns: masquerade, port map, policy route, tun, detach.
 set -euo pipefail
 
-KEEL=${KEEL:?set KEEL to the keel binary}
+CRABA=${CRABA:?set CRABA to the craba binary}
 ROOT=$(cd "$(dirname "$0")/.." && pwd)
-WORKDIR=$(mktemp -d /tmp/keel-netns.XXXXXX)
+WORKDIR=$(mktemp -d /tmp/craba-netns.XXXXXX)
 DIR="$WORKDIR/takeover"
-LOG="$WORKDIR/keel.log"
+LOG="$WORKDIR/craba.log"
 mkdir -p "$DIR"
 
 ns() { ip netns exec "$1" "${@:2}"; }
@@ -24,7 +24,7 @@ kill_tree() {
 cleanup() {
     local status=$?
     set +e
-    kill_tree "${KEEL_PID:-}"
+    kill_tree "${CRABA_PID:-}"
     kill_tree "${HTTP_PID:-}"
     kill_tree "${UDP_PID:-}"
     kill_tree "${TUN_PID:-}"
@@ -96,8 +96,8 @@ table = 110
 EOF
 mv "$DIR/r-wan.toml.tmp" "$DIR/r-wan.toml"
 
-ns krt "$KEEL" run "$DIR" >"$LOG" 2>&1 &
-KEEL_PID=$!
+ns krt "$CRABA" run "$DIR" >"$LOG" 2>&1 &
+CRABA_PID=$!
 
 wait_log() {
     local needle=$1
@@ -105,8 +105,8 @@ wait_log() {
         if grep -q "$needle" "$LOG"; then
             return 0
         fi
-        if ! kill -0 "$KEEL_PID" 2>/dev/null; then
-            echo "keel exited early"
+        if ! kill -0 "$CRABA_PID" 2>/dev/null; then
+            echo "craba exited early"
             cat "$LOG"
             return 1
         fi
@@ -199,7 +199,7 @@ while time.time() < deadline and len(ids) < 2:
     ident = int.from_bytes(data[38:40], "big")
     if dst == "10.2.0.2" and src == "10.2.0.1":
         ids.append(ident)
-open("/tmp/keel-icmp-ids", "w").write(" ".join(str(i) for i in ids))
+open("/tmp/craba-icmp-ids", "w").write(" ".join(str(i) for i in ids))
 print("wire_ids", ids)
 PY
 CAP_PID=$!
@@ -217,7 +217,7 @@ def csum(data):
 
 def ping(src):
     ident = 0x4242
-    body = struct.pack("!BBHHH", 8, 0, 0, ident, 1) + b"keel"
+    body = struct.pack("!BBHHH", 8, 0, 0, ident, 1) + b"craba"
     body = body[:2] + csum(body).to_bytes(2, "big") + body[4:]
     s = socket.socket(socket.AF_INET, socket.SOCK_RAW, socket.IPPROTO_ICMP)
     s.bind((src, 0))
@@ -232,7 +232,7 @@ threading.Thread(target=ping, args=("10.1.0.2",)).start()
 threading.Thread(target=ping, args=("10.1.0.3",)).start()
 PY
 wait "$CAP_PID" || true
-ids=$(cat /tmp/keel-icmp-ids 2>/dev/null || true)
+ids=$(cat /tmp/craba-icmp-ids 2>/dev/null || true)
 echo "captured $ids"
 # two SNATed echoes should not share an ident
 python3 - <<PY
@@ -241,7 +241,7 @@ assert len(ids) >= 2, ids
 assert ids[0] != ids[1], ids
 print("icmp ids unique")
 PY
-rm -f /tmp/keel-icmp-ids
+rm -f /tmp/craba-icmp-ids
 
 echo "nomask_to leaves intranet source"
 ns kwan ip route replace 10.1.0.0/24 via 10.2.0.1

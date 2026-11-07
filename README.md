@@ -1,16 +1,18 @@
-# keel
+# craba
 
-容器运行时只把网络建出来，比如桥或 veth。伪装、静态端口转发，以及文件里声明的策略路由，交给 keel。
+<p align="center"><img src="logo.png" width="180" alt="craba"></p>
 
-keel 不分配地址，不拨 VPN，不跑 DHCP，也不创建网卡。地址归创建这块网卡的人。网卡名放进接管目录之后，keel 只搬包：读网卡上已经有的 IPv4，把从这块网卡转发出去的包源地址改成它，回来的包改回去，并按文件做端口映射。
+名字取自 crab（Rust 的螃蟹）和底座。容器运行时只把网络建出来，比如桥或 veth。伪装、静态端口转发，以及文件里声明的策略路由，交给 craba。
+
+craba 不分配地址，不拨 VPN，不跑 DHCP，也不创建网卡。地址归创建这块网卡的人。网卡名放进接管目录之后，craba 只搬包：读网卡上已经有的 IPv4，把从这块网卡转发出去的包源地址改成它，回来的包改回去，并按文件做端口映射。
 
 放进目录的是出口，例如物理口、WireGuard、tun，或者想让流量从它出去的 veth。容器桥不要放进去。桥上的直连路由留着。桥也被接管的话，发往桥内地址的包会被改成桥自己的地址。
 
 ## 用法
 
-下面是 unas 上现在的接法。进程要 root。平时不用手敲命令：systemd 把 keel 拉成常驻进程，它盯着 `/etc/keel` 和本网络命名空间里的网卡。网卡出现、地址变了，或者目录里的文件变了，它马上再处理一次；没有这些事件时，大约每 500 毫秒再看一眼。
+下面是 unas 上现在的接法。进程要 root。平时不用手敲命令：systemd 把 craba 拉成常驻进程，它盯着 `/etc/craba` 和本网络命名空间里的网卡。网卡出现、地址变了，或者目录里的文件变了，它马上再处理一次；没有这些事件时，大约每 500 毫秒再看一眼。
 
-开始之前，这些已经在机器上，keel 不负责创建：
+开始之前，这些已经在机器上，craba 不负责创建：
 
 - 出口网卡 `enp2s0`，地址 `192.168.5.15/24`，默认路由经 `192.168.5.1` 出去
 - 桥 `br-svc`，地址 `10.10.10.1/24`，podman 网络 `svc-br`
@@ -19,7 +21,7 @@ keel 不分配地址，不拨 VPN，不跑 DHCP，也不创建网卡。地址归
 - jellyfin 的桥地址 `10.10.10.7`，听 8096；macvlan 地址是 `192.168.5.56`
 - `sysctl net.ipv4.ip_forward` 的结果是 `1`
 
-这三个容器同时接着 macvlan 和桥。默认路由留在 macvlan 上，走 `192.168.5.1`。从桥地址发出的应答必须回到桥上，否则客户端等的是 `192.168.5.15` 的回包，包却从 macvlan 走了。在容器自己的网络命名空间里加策略路由，优先级不要用 keel 的 20000 段。桥上网卡的名字以容器里实际的为准：
+这三个容器同时接着 macvlan 和桥。默认路由留在 macvlan 上，走 `192.168.5.1`。从桥地址发出的应答必须回到桥上，否则客户端等的是 `192.168.5.15` 的回包，包却从 macvlan 走了。在容器自己的网络命名空间里加策略路由，优先级不要用 craba 的 20000 段。桥上网卡的名字以容器里实际的为准：
 
 ```bash
 ip route replace 10.10.10.0/24 dev eth0 scope link table 110
@@ -35,39 +37,39 @@ immich、jellyfin 同样处理，`from` 换成各自的桥地址。容器重建�
 
 ```bash
 cargo build --release
-sudo install -m 755 target/release/keel /usr/bin/keel
-sudo install -m 644 systemd/keel.service /etc/systemd/system/keel.service
+sudo install -m 755 target/release/craba /usr/bin/craba
+sudo install -m 644 systemd/craba.service /etc/systemd/system/craba.service
 sudo systemctl daemon-reload
-sudo systemctl enable --now keel
+sudo systemctl enable --now craba
 ```
 
-服务起来后日志里有 `watching /etc/keel`。停服务时改写卸掉，桥、容器和地址都还在。
+服务起来后日志里有 `watching /etc/craba`。停服务时改写卸掉，桥、容器和地址都还在。
 
 ```bash
-sudo systemctl stop keel
+sudo systemctl stop craba
 ```
 
 临时看一次、或者测试脚本里，仍可以前台跑某个目录，Ctrl-C 就退出：
 
 ```bash
-sudo keel run /tmp/keel
-sudo keel migrate /etc/keel
+sudo craba run /tmp/craba
+sudo craba migrate /etc/craba
 ```
 
 ### 写文件
 
-一个文件对应一块网卡，文件名是 `<网卡>.toml`。这里只接管出口 `enp2s0`，不要建 `br-svc.toml`。daemon 已经在跑，把文件放进 `/etc/keel` 即可，不用再启动一次。
+一个文件对应一块网卡，文件名是 `<网卡>.toml`。这里只接管出口 `enp2s0`，不要建 `br-svc.toml`。daemon 已经在跑，把文件放进 `/etc/craba` 即可，不用再启动一次。
 
 旧的无扩展名文件不会加载。目录里如果还有这种文件，跑一次：
 
 ```bash
-sudo keel migrate /etc/keel
+sudo craba migrate /etc/craba
 ```
 
 会写出 `<网卡>.toml`，原文改名为 `<网卡>.bak`。
 
 ```bash
-sudo tee /etc/keel/enp2s0.toml >/dev/null <<'EOF'
+sudo tee /etc/craba/enp2s0.toml >/dev/null <<'EOF'
 [[map]]
 proto = "tcp"
 ext = "8080"
@@ -93,13 +95,13 @@ EOF
 
 不要把 `ext` 写成 `80` 或 `22`。80 不拿来做这台机器的入口，22 是 SSH。
 
-出口地址不用写。keel 自己读 `enp2s0` 上现有的 `192.168.5.15`。
+出口地址不用写。craba 自己读 `enp2s0` 上现有的 `192.168.5.15`。
 
-`journalctl -u keel -f` 里出现这两行就可以用了：
+`journalctl -u craba -f` 里出现这两行就可以用了：
 
 ```text
-keel: attached enp2s0 addr=192.168.5.15 l3_off=14
-keel: config enp2s0 addr=192.168.5.15 gen=1 maps=3
+craba: attached enp2s0 addr=192.168.5.15 l3_off=14
+craba: config enp2s0 addr=192.168.5.15 gen=1 maps=3
 ```
 
 `maps=3` 就是文件里那三行。`l3_off=14` 表示这块网卡有以太网头。tun、WireGuard 会显示 `l3_off=0`，文件写法一样。
@@ -110,32 +112,32 @@ keel: config enp2s0 addr=192.168.5.15 gen=1 maps=3
 - http://192.168.5.15:2283/ 打开 immich
 - http://192.168.5.15:8096/web/ 打开 jellyfin
 
-容器自己的地址是第二条路，不经过 keel：http://192.168.5.55/ 、http://192.168.5.54:2283/ 、http://192.168.5.56:8096/web/ 。
+容器自己的地址是第二条路，不经过 craba：http://192.168.5.55/ 、http://192.168.5.54:2283/ 、http://192.168.5.56:8096/web/ 。
 
 nextcloud 会核对 Host。`192.168.5.15:8080` 要写进它的 `trusted_domains`，否则页面是 400。实例如果把协议固定成 https，而容器只听 80，直接访问会被转到没有人听的 443。把这项改写限制到来自反向代理的连接上，局域网这两条地址就停在 http。unas 上反向代理是 `192.168.5.29`，`overwritecondaddr` 用 `^192\.168\.5\.29$`。
 
 容器里 `ping 223.5.5.5` 能通。桥上看到的是容器桥地址，网上看到的是 `192.168.5.15`。
 
-删掉 `/etc/keel/enp2s0.toml`，这块网卡上的改写就卸掉。daemon 继续跑，下一次把文件放回去会再挂上。
+删掉 `/etc/craba/enp2s0.toml`，这块网卡上的改写就卸掉。daemon 继续跑，下一次把文件放回去会再挂上。
 
 ### VPN 在另一个网络命名空间
 
-主机上这份 keel 看不到那个命名空间里的 `wg0`。再开一份，让它进那个命名空间：
+主机上这份 craba 看不到那个命名空间里的 `wg0`。再开一份，让它进那个命名空间：
 
 ```bash
-sudo mkdir -p /etc/keel/vpn
-sudo tee /etc/keel/vpn/wg0.toml >/dev/null <<'EOF'
+sudo mkdir -p /etc/craba/vpn
+sudo tee /etc/craba/vpn/wg0.toml >/dev/null <<'EOF'
 [[map]]
 proto = "tcp"
 ext = "8080"
 dst = "10.10.10.20:80"
 EOF
-sudo install -m 644 systemd/keel@.service /etc/systemd/system/keel@.service
+sudo install -m 644 systemd/craba@.service /etc/systemd/system/craba@.service
 sudo systemctl daemon-reload
-sudo systemctl enable --now keel@vpn
+sudo systemctl enable --now craba@vpn
 ```
 
-`keel@vpn` 使用 `NetworkNamespacePath=/run/netns/vpn`，所以 `vpn` 这个命名空间要先在。它只读 `/etc/keel/vpn/` 里的文件，接管的是命名空间里面的 `wg0`。主机那份继续读 `/etc/keel/` 下的文件，子目录会被忽略。不要把连进命名空间的那对 veth 放进任何一份目录。
+`craba@vpn` 使用 `NetworkNamespacePath=/run/netns/vpn`，所以 `vpn` 这个命名空间要先在。它只读 `/etc/craba/vpn/` 里的文件，接管的是命名空间里面的 `wg0`。主机那份继续读 `/etc/craba/` 下的文件，子目录会被忽略。不要把连进命名空间的那对 veth 放进任何一份目录。
 
 ### 包的两边
 
@@ -167,7 +169,7 @@ nextcloud 的应答离开 enp2s0 时，源地址改回 192.168.5.15，源端口�
 文件可以是空的。daemon 在跑的时候：
 
 ```bash
-sudo touch /etc/keel/enp2s0.toml
+sudo touch /etc/craba/enp2s0.toml
 ```
 
 容器能访问外网。外面没有 `8080` 这种入口。
@@ -207,13 +209,13 @@ to = "10.10.10.0/24"
 运行时加一条映射（文件仍是基线，进程退出后 overlay 消失）：
 
 ```bash
-echo 'MAP ADD enp2s0 tcp 18080 10.10.10.20 80' | sudo socat - UNIX-CONNECT:/run/keel.sock
+echo 'MAP ADD enp2s0 tcp 18080 10.10.10.20 80' | sudo socat - UNIX-CONNECT:/run/craba.sock
 ```
 
 ### 日志
 
 ```text
-keel: stats enp2s0 snat=2 dnat=1 rev=3 err=0
+craba: stats enp2s0 snat=2 dnat=1 rev=3 err=0
 ```
 
 `snat` 是出去时改了源地址。`dnat` 是按 `map` 新建了一条进来的转发。`rev` 是回来的包被改了回去。`err` 不是 0 就说明有包没改成功。
@@ -242,11 +244,11 @@ table = 110
 
 `from` 变成 `ip rule`，优先级从 20000 起。`route` 变成协议号 200 的路由。进程退出或文件删掉后，只删这些。表号不要用 0 和 253–255。网段要写网络地址，`10.20.20.0/24` 可以，`10.20.20.2/24` 不行。
 
-`#` 后面到行尾是注释。keel 大约每 500 毫秒重读目录。网卡还没出现就先跳过；网卡在但还没有 IPv4 时，路由会装上，包改写要等地址出现。
+`#` 后面到行尾是注释。craba 大约每 500 毫秒重读目录。网卡还没出现就先跳过；网卡在但还没有 IPv4 时，路由会装上，包改写要等地址出现。
 
 ## 和主机防火墙的关系
 
-TC ingress 早于 netfilter PREROUTING，主机防火墙看到的入站包已经是 DNAT 之后的内网地址。TC egress 晚于 POSTROUTING，主机 netfilter 看到的还是 NAT 前的内网源地址。keel 的连接状态不在 nf_conntrack 里。`rp_filter`、conntrack helper、按外部地址写的 nft 规则，行为会和 iptables NAT 不一样。
+TC ingress 早于 netfilter PREROUTING，主机防火墙看到的入站包已经是 DNAT 之后的内网地址。TC egress 晚于 POSTROUTING，主机 netfilter 看到的还是 NAT 前的内网源地址。craba 的连接状态不在 nf_conntrack 里。`rp_filter`、conntrack helper、按外部地址写的 nft 规则，行为会和 iptables NAT 不一样。
 
 本机自己发出的包（`ingress_ifindex == 0`，或 `bpf_fib_lookup` 判定非转发）不改写。SSH 还在。
 
@@ -264,39 +266,39 @@ TC ingress 早于 netfilter PREROUTING，主机防火墙看到的入站包已经
 
 ```bash
 cargo build
-# 二进制在 target/debug/keel
+# 二进制在 target/debug/craba
 ```
 
 目标机不需要 rustc 或 clang。下面的 arch 和 unas 都是把这台 Ubuntu 上编出来的二进制拷过去跑的，glibc 2.43 的二进制可以在 glibc 2.44 上跑。
 
 ## 测试
 
-三次都用 root。keel 只挂出口，不改出口地址，也不挂容器桥。
+三次都用 root。craba 只挂出口，不改出口地址，也不挂容器桥。
 
 ### 隔离网络命名空间
 
 在开发机单独的路由命名空间里跑，不碰主机的 nftables，也不改全局转发开关。
 
 ```bash
-sudo KEEL=target/debug/keel tests/netns.sh
+sudo CRABA=target/debug/craba tests/netns.sh
 ```
 
 覆盖了伪装后的 ping、TCP 映射、UDP 映射、策略路由的添加和删除、tun（`l3_off=0`），以及卸下之后同一条 ping 失败。脚本打印 `ok`。
 
 ### arch 上的真实外网
 
-`arch` 是 192.168.5.80，Arch Linux，内核 7.3，转发已经打开，nftables 为空。上面没有 rustc。客户端网段不由主机伪装；主机只把 keel 的出口地址再做一次出口伪装。这样 ping 能通，并且抓包能看到源地址被改写，才能说明是 keel 做的。
+`arch` 是 192.168.5.80，Arch Linux，内核 7.3，转发已经打开，nftables 为空。上面没有 rustc。客户端网段不由主机伪装；主机只把 craba 的出口地址再做一次出口伪装。这样 ping 能通，并且抓包能看到源地址被改写，才能说明是 craba 做的。
 
 ```bash
-sudo KEEL=/tmp/keel-arch/keel tests/external.sh
-sudo KEEL=/tmp/keel-arch/keel tests/capture.sh
+sudo CRABA=/tmp/craba-arch/craba tests/external.sh
+sudo CRABA=/tmp/craba-arch/craba tests/capture.sh
 ```
 
 bridge、veth、tun 三种都对 `223.5.5.5` 做了 ICMP、TCP `18080` 和 UDP。`tcpdump` 同时看客户端一侧和出口一侧，ICMP id 和 TCP 序列号两边一致。`capture.sh` 结束时 `fails=0`。
 
 tun 和以太网用的是同一套程序，差别只是 `l3_off`。测试里的 tun 中继要自己把校验和算完再写入 tun，否则对端会丢掉校验和还没填完的 TCP。
 
-没有测 IPv6 和 IP 分片，也没有把 keel 挂到 arch 的 `eth0` 上。
+没有测 IPv6 和 IP 分片，也没有把 craba 挂到 arch 的 `eth0` 上。
 
 ### unas 上的 podman
 
@@ -308,20 +310,20 @@ tun 和以太网用的是同一套程序，差别只是 `l3_off`。测试里的 
 
 - 容器只加入 `svc-br`，地址 `10.10.10.5/24`，容器里补上 `default via 10.10.10.1`。`svc-br` 是 internal，podman 不会替它加默认路由。
 - 接管目录里只有 `enp2s0`，内容是 `map tcp 18080 10.10.10.5 80`。
-- 没挂 keel 时，容器里 ping `223.5.5.5` 两个包都丢失。
+- 没挂 craba 时，容器里 ping `223.5.5.5` 两个包都丢失。
 - 挂上之后两个包都回来，约 20.5 ms。`br-svc` 上源地址是 `10.10.10.5`，`enp2s0` 上是 `192.168.5.15`，ICMP id 相同。
 - 局域网另一台机器访问 `http://192.168.5.15:18080/`，得到 nginx 欢迎页。出口上是 `192.168.5.15:18080`，进桥后是容器的 `80`，TCP 序列号相同。
 
 veth：
 
-- 主机侧 `keelv0` 为 `10.20.20.1/24`，对端放进 netns `keel-veth`，地址 `10.20.20.2/24`，默认路由指向 `10.20.20.1`。
-- 第二个 nginx 用 `podman run --network ns:/run/netns/keel-veth` 接进这个命名空间。
-- 同一份 `enp2s0` 文件加上 `map tcp 18081 10.20.20.2 80`。keel 重读后日志是 `gen=2 maps=2`。
+- 主机侧 `crabav0` 为 `10.20.20.1/24`，对端放进 netns `craba-veth`，地址 `10.20.20.2/24`，默认路由指向 `10.20.20.1`。
+- 第二个 nginx 用 `podman run --network ns:/run/netns/craba-veth` 接进这个命名空间。
+- 同一份 `enp2s0` 文件加上 `map tcp 18081 10.20.20.2 80`。craba 重读后日志是 `gen=2 maps=2`。
 - 容器里 `ping 223.5.5.5` 成功，`wget http://www.baidu.com/` 拿到首页。ICMP id `40285` 在 veth 上是 `10.20.20.2`，在 `enp2s0` 上是 `192.168.5.15`。
 - 访问 `http://192.168.5.15:18081/` 得到欢迎页。序列号 `966303690`，出口端口 `18081`，veth 上是 `10.20.20.2:80`。原来的 `18080` 仍然返回 200。计数 `err=0`。
 
-测完已停掉 keel，删掉 `enp2s0` 上的 clsact、两个测试容器、这对 veth、netns 和测试镜像。`br-svc` 与 `enp2s0` 的地址未改，原来的容器仍在运行，`18080` 和 `18081` 已关闭。
+测完已停掉 craba，删掉 `enp2s0` 上的 clsact、两个测试容器、这对 veth、netns 和测试镜像。`br-svc` 与 `enp2s0` 的地址未改，原来的容器仍在运行，`18080` 和 `18081` 已关闭。
 
 ## 许可
 
-`bpf/keel.bpf.c` 是 GPL-2.0-only。
+`bpf/craba.bpf.c` 是 GPL-2.0-only。

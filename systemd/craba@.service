@@ -1,10 +1,10 @@
 [Unit]
-Description=Keel in network namespace %i
+Description=Craba in network namespace %i
 After=network.target
 
 [Service]
 Type=simple
-ExecStart=/usr/bin/keel run /etc/keel/%i
+ExecStart=/usr/bin/craba run /etc/craba/%i
 NetworkNamespacePath=/run/netns/%i
 Restart=on-failure
 RestartSec=2

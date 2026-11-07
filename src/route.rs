@@ -220,6 +220,6 @@ fn json_u32(value: Option<&Value>) -> Option<u32> {
 }
 
 fn log(line: String) {
-    eprintln!("keel: {line}");
+    eprintln!("craba: {line}");
     let _ = std::io::Write::flush(&mut std::io::stderr());
 }

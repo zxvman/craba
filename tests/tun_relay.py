@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """Copy IPv4 between a tun device and an ethernet interface.
 
-Keel rewrites packets on the tun. This process is only the other end of that
+Craba rewrites packets on the tun. This process is only the other end of that
 tun: it does not change addresses. Packets read from the tun are sent as
 ethernet frames; frames whose IPv4 destination is the tun address are written
 back into the tun.

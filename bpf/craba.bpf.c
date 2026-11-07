@@ -15,10 +15,10 @@
 #define __type(name, val) typeof(val) *name
 #endif
 
-#define KEEL_TCP 6
-#define KEEL_UDP 17
-#define KEEL_ICMP 1
-#define KEEL_ICMP6 58
+#define CRABA_TCP 6
+#define CRABA_UDP 17
+#define CRABA_ICMP 1
+#define CRABA_ICMP6 58
 
 #define F_MASQ 1u
 #define F_EGRESS_DENY 2u
@@ -43,7 +43,7 @@
 #define ST_ICMPERR 6
 #define ST_HAIRPIN 7
 
-struct keel_cfg {
+struct craba_cfg {
 	__u32 ext_ip;
 	__u32 gen;
 	__u32 l3_off;
@@ -170,7 +170,7 @@ struct {
 	__uint(type, BPF_MAP_TYPE_ARRAY);
 	__uint(max_entries, 1);
 	__type(key, __u32);
-	__type(value, struct keel_cfg);
+	__type(value, struct craba_cfg);
 } cfg_map SEC(".maps");
 
 struct {
@@ -253,7 +253,7 @@ static __always_inline void stat_inc(__u32 idx)
 		*val += 1;
 }
 
-static __always_inline struct keel_cfg *load_cfg(void)
+static __always_inline struct craba_cfg *load_cfg(void)
 {
 	__u32 idx = 0;
 	return bpf_map_lookup_elem(&cfg_map, &idx);
@@ -299,7 +299,7 @@ static __always_inline int lpm_hit(void *map, __u32 addr)
 	return val != 0;
 }
 
-static __always_inline int want_snat(const struct keel_cfg *cfg, const struct tuple *t)
+static __always_inline int want_snat(const struct craba_cfg *cfg, const struct tuple *t)
 {
 	if (!(cfg->flags & F_MASQ))
 		return 0;
@@ -336,7 +336,7 @@ static __always_inline int filter_hit(const struct filter_rule *r, const struct 
 	return 1;
 }
 
-static __always_inline int filter_decide(const struct keel_cfg *cfg, const struct tuple *t, __u8 dir)
+static __always_inline int filter_decide(const struct craba_cfg *cfg, const struct tuple *t, __u8 dir)
 {
 	__u32 i;
 
@@ -405,11 +405,11 @@ static __always_inline int parse4(struct __sk_buff *skb, __u32 l3, struct tuple 
 		t->l4 = 0;
 		return 0;
 	}
-	if (proto != KEEL_TCP && proto != KEEL_UDP && proto != KEEL_ICMP)
+	if (proto != CRABA_TCP && proto != CRABA_UDP && proto != CRABA_ICMP)
 		return -1;
 	if (skb->len < t->l4 + 8)
 		return -1;
-	if (proto == KEEL_ICMP) {
+	if (proto == CRABA_ICMP) {
 		__u8 type = 0;
 		__u16 id = 0;
 
@@ -421,7 +421,7 @@ static __always_inline int parse4(struct __sk_buff *skb, __u32 l3, struct tuple 
 		t->sport = id;
 		t->dport = id;
 	} else {
-		if (proto == KEEL_TCP && skb->len < t->l4 + 20)
+		if (proto == CRABA_TCP && skb->len < t->l4 + 20)
 			return -1;
 		if (bpf_skb_load_bytes(skb, t->l4, &t->sport, 2) < 0)
 			return -1;
@@ -454,7 +454,7 @@ static __always_inline int l4_csum_ok(struct __sk_buff *skb, struct tuple *t)
 
 	if (csum_partial(skb) || t->l4 == 0)
 		return 0;
-	if (t->proto != KEEL_UDP)
+	if (t->proto != CRABA_UDP)
 		return 1;
 	if (bpf_skb_load_bytes(skb, t->l4 + 6, &csum, 2) < 0)
 		return 0;
@@ -465,9 +465,9 @@ static __always_inline int fix_l4_ip(struct __sk_buff *skb, struct tuple *t, __u
 {
 	__u32 off;
 
-	if (t->l4 == 0 || t->proto == KEEL_ICMP || !l4_csum_ok(skb, t))
+	if (t->l4 == 0 || t->proto == CRABA_ICMP || !l4_csum_ok(skb, t))
 		return 0;
-	off = t->l4 + (t->proto == KEEL_TCP ? 16 : 6);
+	off = t->l4 + (t->proto == CRABA_TCP ? 16 : 6);
 	return bpf_l4_csum_replace(skb, off, old_ip, new_ip, BPF_F_PSEUDO_HDR | 4);
 }
 
@@ -477,14 +477,14 @@ static __always_inline int fix_l4_port(struct __sk_buff *skb, struct tuple *t, _
 
 	if (old_p == new_p || t->l4 == 0)
 		return 0;
-	if (t->proto == KEEL_ICMP) {
+	if (t->proto == CRABA_ICMP) {
 		if (bpf_l4_csum_replace(skb, t->l4 + 2, old_p, new_p, 2) < 0)
 			return -1;
 		return bpf_skb_store_bytes(skb, t->l4 + 4, &new_p, 2, 0);
 	}
 	if (!l4_csum_ok(skb, t))
 		return 0;
-	off = t->l4 + (t->proto == KEEL_TCP ? 16 : 6);
+	off = t->l4 + (t->proto == CRABA_TCP ? 16 : 6);
 	return bpf_l4_csum_replace(skb, off, old_p, new_p, 2);
 }
 
@@ -510,7 +510,7 @@ static __always_inline int apply(struct __sk_buff *skb, struct tuple *t, const s
 	}
 	if (t->l4 == 0)
 		return 0;
-	if (t->proto == KEEL_ICMP) {
+	if (t->proto == CRABA_ICMP) {
 		__u16 new_id = t->sport;
 
 		if (v->do_src && v->new_sport != t->sport)
@@ -565,7 +565,7 @@ static __always_inline __u16 pick_icmp_id(const struct tuple *t, __u32 ext_ip, _
 		rev.dst = ext_ip;
 		rev.sport = id;
 		rev.dport = id;
-		rev.proto = KEEL_ICMP;
+		rev.proto = CRABA_ICMP;
 		v = bpf_map_lookup_elem(&ct_map, &rev);
 		if (!v || v->gen != gen || (v->do_dst && v->new_dst == t->src && v->new_dport == t->sport))
 			return id;
@@ -580,7 +580,7 @@ static __always_inline int tcp_syn(struct __sk_buff *skb, const struct tuple *t)
 {
 	__u8 flags = 0;
 
-	if (t->proto != KEEL_TCP || t->l4 == 0)
+	if (t->proto != CRABA_TCP || t->l4 == 0)
 		return 0;
 	if (bpf_skb_load_bytes(skb, t->l4 + 13, &flags, 1) < 0)
 		return 0;
@@ -645,12 +645,12 @@ static __always_inline int install_pair(struct ct_key *fwd_key, struct ct_val *f
 	return 0;
 }
 
-static __always_inline int keel_egress(struct __sk_buff *skb, __u32 family)
+static __always_inline int craba_egress(struct __sk_buff *skb, __u32 family)
 {
 	struct tuple t;
 	struct ct_key key;
 	struct ct_val *found;
-	struct keel_cfg *cfg;
+	struct craba_cfg *cfg;
 	struct ct_val fwd;
 	struct ct_val back;
 	struct ct_key rev;
@@ -698,7 +698,7 @@ static __always_inline int keel_egress(struct __sk_buff *skb, __u32 family)
 	if (!is_forwarded(skb, &t))
 		return TC_ACT_OK;
 
-	if (t.proto == KEEL_ICMP && t.icmp_type != 8) {
+	if (t.proto == CRABA_ICMP && t.icmp_type != 8) {
 		if (rewrite_icmp_error(skb, &t, cfg->gen) < 0) {
 			stat_inc(ST_ERR);
 			return TC_ACT_SHOT;
@@ -706,7 +706,7 @@ static __always_inline int keel_egress(struct __sk_buff *skb, __u32 family)
 		return TC_ACT_OK;
 	}
 
-	if (t.dst == cfg->ext_ip && t.proto != KEEL_ICMP) {
+	if (t.dst == cfg->ext_ip && t.proto != CRABA_ICMP) {
 		__builtin_memset(&dk, 0, sizeof(dk));
 		dk.proto = t.proto;
 		dk.port = t.dport;
@@ -756,11 +756,11 @@ static __always_inline int keel_egress(struct __sk_buff *skb, __u32 family)
 		return TC_ACT_OK;
 	if (t.src == cfg->ext_ip)
 		return TC_ACT_OK;
-	if (t.proto == KEEL_ICMP && t.icmp_type != 8)
+	if (t.proto == CRABA_ICMP && t.icmp_type != 8)
 		return TC_ACT_OK;
 
 	ext_id = t.sport;
-	if (t.proto == KEEL_ICMP)
+	if (t.proto == CRABA_ICMP)
 		ext_id = pick_icmp_id(&t, cfg->ext_ip, cfg->gen);
 
 	__builtin_memset(&fwd, 0, sizeof(fwd));
@@ -800,12 +800,12 @@ static __always_inline int keel_egress(struct __sk_buff *skb, __u32 family)
 	return TC_ACT_OK;
 }
 
-static __always_inline int keel_ingress(struct __sk_buff *skb, __u32 family)
+static __always_inline int craba_ingress(struct __sk_buff *skb, __u32 family)
 {
 	struct tuple t;
 	struct ct_key key;
 	struct ct_val *found;
-	struct keel_cfg *cfg;
+	struct craba_cfg *cfg;
 	struct dnat_key dk;
 	struct dnat_val *dv;
 	struct ct_val fwd;
@@ -846,7 +846,7 @@ static __always_inline int keel_ingress(struct __sk_buff *skb, __u32 family)
 		return TC_ACT_OK;
 	}
 
-	if (t.proto == KEEL_ICMP && t.icmp_type != 8) {
+	if (t.proto == CRABA_ICMP && t.icmp_type != 8) {
 		if (rewrite_icmp_error(skb, &t, cfg->gen) < 0) {
 			stat_inc(ST_ERR);
 			return TC_ACT_SHOT;
@@ -856,7 +856,7 @@ static __always_inline int keel_ingress(struct __sk_buff *skb, __u32 family)
 
 	if (t.dst != cfg->ext_ip)
 		goto filter;
-	if (t.proto == KEEL_ICMP)
+	if (t.proto == CRABA_ICMP)
 		goto filter;
 
 	__builtin_memset(&dk, 0, sizeof(dk));
@@ -930,14 +930,14 @@ static __always_inline int parse6(struct __sk_buff *skb, __u32 l3, __u32 src[4],
 	if (bpf_skb_load_bytes(skb, l3 + 24, dst, 16) < 0)
 		return -1;
 	*proto = nxt;
-	if (nxt == KEEL_TCP || nxt == KEEL_UDP) {
+	if (nxt == CRABA_TCP || nxt == CRABA_UDP) {
 		if (bpf_skb_load_bytes(skb, l3 + 40, sport, 2) < 0)
 			return -1;
 		if (bpf_skb_load_bytes(skb, l3 + 42, dport, 2) < 0)
 			return -1;
 		return 0;
 	}
-	if (nxt == KEEL_ICMP6) {
+	if (nxt == CRABA_ICMP6) {
 		if (bpf_skb_load_bytes(skb, l3 + 40, &type, 1) < 0)
 			return -1;
 		if (type != 128 && type != 129)
@@ -956,10 +956,10 @@ static __always_inline int apply6(struct __sk_buff *skb, __u32 l3, __u8 proto, c
 	if (v->do_src) {
 		if (bpf_skb_store_bytes(skb, l3 + 8, v->new_src, 16, 0) < 0)
 			return -1;
-		if (proto == KEEL_ICMP6 && v->new_sport) {
+		if (proto == CRABA_ICMP6 && v->new_sport) {
 			if (bpf_skb_store_bytes(skb, l3 + 44, &v->new_sport, 2, 0) < 0)
 				return -1;
-		} else if (proto != KEEL_ICMP6 && v->new_sport) {
+		} else if (proto != CRABA_ICMP6 && v->new_sport) {
 			if (bpf_skb_store_bytes(skb, l3 + 40, &v->new_sport, 2, 0) < 0)
 				return -1;
 		}
@@ -967,10 +967,10 @@ static __always_inline int apply6(struct __sk_buff *skb, __u32 l3, __u8 proto, c
 	if (v->do_dst) {
 		if (bpf_skb_store_bytes(skb, l3 + 24, v->new_dst, 16, 0) < 0)
 			return -1;
-		if (proto == KEEL_ICMP6 && v->new_dport) {
+		if (proto == CRABA_ICMP6 && v->new_dport) {
 			if (bpf_skb_store_bytes(skb, l3 + 44, &v->new_dport, 2, 0) < 0)
 				return -1;
-		} else if (proto != KEEL_ICMP6 && v->new_dport) {
+		} else if (proto != CRABA_ICMP6 && v->new_dport) {
 			if (bpf_skb_store_bytes(skb, l3 + 42, &v->new_dport, 2, 0) < 0)
 				return -1;
 		}
@@ -978,9 +978,9 @@ static __always_inline int apply6(struct __sk_buff *skb, __u32 l3, __u8 proto, c
 	return 0;
 }
 
-static __always_inline int keel6(struct __sk_buff *skb, __u32 family, int egress)
+static __always_inline int craba6(struct __sk_buff *skb, __u32 family, int egress)
 {
-	struct keel_cfg *cfg;
+	struct craba_cfg *cfg;
 	struct ct6_key key = {};
 	struct ct6_val *found;
 	struct ct6_val fwd = {};
@@ -1097,30 +1097,30 @@ static __always_inline int dispatch(struct __sk_buff *skb, __u32 family, int egr
 	if (bpf_skb_load_bytes(skb, l3, &ver, 1) < 0)
 		return TC_ACT_OK;
 	if ((ver >> 4) == 6)
-		return keel6(skb, family, egress);
-	return egress ? keel_egress(skb, family) : keel_ingress(skb, family);
+		return craba6(skb, family, egress);
+	return egress ? craba_egress(skb, family) : craba_ingress(skb, family);
 }
 
-SEC("classifier/keel_egress")
-int keel_egress_eth(struct __sk_buff *skb)
+SEC("classifier/craba_egress")
+int craba_egress_eth(struct __sk_buff *skb)
 {
 	return dispatch(skb, 14, 1);
 }
 
-SEC("classifier/keel_ingress")
-int keel_ingress_eth(struct __sk_buff *skb)
+SEC("classifier/craba_ingress")
+int craba_ingress_eth(struct __sk_buff *skb)
 {
 	return dispatch(skb, 14, 0);
 }
 
-SEC("classifier/keel_egress_l3")
-int keel_egress_l3(struct __sk_buff *skb)
+SEC("classifier/craba_egress_l3")
+int craba_egress_l3(struct __sk_buff *skb)
 {
 	return dispatch(skb, 0, 1);
 }
 
-SEC("classifier/keel_ingress_l3")
-int keel_ingress_l3(struct __sk_buff *skb)
+SEC("classifier/craba_ingress_l3")
+int craba_ingress_l3(struct __sk_buff *skb)
 {
 	return dispatch(skb, 0, 0);
 }

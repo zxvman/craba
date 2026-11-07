@@ -1,11 +1,11 @@
 [Unit]
-Description=Keel interface watcher
+Description=Craba interface watcher
 After=systemd-udevd.service network-pre.target
 Wants=network-pre.target
 
 [Service]
 Type=simple
-ExecStart=/usr/bin/keel
+ExecStart=/usr/bin/craba
 Restart=on-failure
 RestartSec=1
 

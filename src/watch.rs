@@ -27,14 +27,14 @@ impl Watch {
         let netlink = match open_netlink() {
             Ok(fd) => Some(fd),
             Err(err) => {
-                eprintln!("keel: netlink watch off: {err:#}");
+                eprintln!("craba: netlink watch off: {err:#}");
                 None
             }
         };
         let inotify = match open_inotify(&dir) {
             Ok(fd) => Some(fd),
             Err(err) => {
-                eprintln!("keel: directory watch off: {err:#}");
+                eprintln!("craba: directory watch off: {err:#}");
                 None
             }
         };
@@ -75,7 +75,7 @@ impl Watch {
         if let Some(fd) = &self.inotify {
             if drain_inotify(fd.as_raw_fd()) {
                 if let Err(err) = add_watch(fd.as_raw_fd(), &self.dir) {
-                    eprintln!("keel: directory watch off: {err:#}");
+                    eprintln!("craba: directory watch off: {err:#}");
                 }
             }
         }
