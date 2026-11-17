@@ -21,6 +21,7 @@
 | [双接口容器](双接口容器.md) | 桥 + macvlan 同时接入 |
 | [VPN 命名空间](VPN命名空间.md) | `craba@vpn` |
 | [控制面](控制面.md) | unix socket：STATUS / MAP |
+| [日志](日志.md) | journal 行含义、stats 排错 |
 | [防火墙](防火墙.md) | 和主机 netfilter 的先后顺序 |
 | [构建与测试](构建与测试.md) | 依赖、netns、外网脚本 |
 
