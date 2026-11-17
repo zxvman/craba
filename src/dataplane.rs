@@ -3,11 +3,14 @@ use std::net::{Ipv4Addr, Ipv6Addr};
 use anyhow::{Context, Result};
 use aya::maps::lpm_trie::{Key as LpmKey, LpmTrie};
 use aya::maps::{Array, HashMap as BpfHash, PerCpuArray};
-use aya::programs::tc::{qdisc_add_clsact, SchedClassifierLink};
+use aya::programs::links::LinkOrder;
+use aya::programs::tc::{qdisc_add_clsact, SchedClassifierLink, TcAttachOptions};
 use aya::programs::{SchedClassifier, TcAttachType};
 use aya::{Ebpf, Pod};
 
-use crate::config::{raw_ip, raw_port, Cidr4, Cidr6, CompiledFilter, IfaceSpec, PortMap, PortMap6};
+use crate::config::{
+    raw_ip, raw_port, Cidr4, Cidr6, CompiledFilter, CompiledFilter6, IfaceSpec, PortMap, PortMap6,
+};
 
 const BPF_OBJ: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/craba.bpf.o"));
 
@@ -31,6 +34,7 @@ struct Cfg {
     l3_off: u32,
     flags: u32,
     nfilter: u32,
+    nfilter6: u32,
     tcp_sec: u32,
     udp_sec: u32,
     syn_sec: u32,
@@ -48,7 +52,7 @@ struct DnatKey {
 }
 
 #[repr(C)]
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, Eq, PartialEq)]
 struct DnatVal {
     ip: u32,
     port: u16,
@@ -59,7 +63,7 @@ struct DnatVal {
 }
 
 #[repr(C)]
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, Eq, PartialEq)]
 struct Dnat6Val {
     ip: [u32; 4],
     port: u16,
@@ -84,7 +88,31 @@ struct FilterRule {
     dir: u8,
     action: u8,
     pad: u8,
-    _pad: u32,
+    match_mark: u32,
+    match_mask: u32,
+    set_mark: u32,
+    set_mask: u32,
+}
+
+#[repr(C)]
+#[derive(Clone, Copy)]
+struct Filter6Rule {
+    from: [u32; 4],
+    from_mask: [u32; 4],
+    to: [u32; 4],
+    to_mask: [u32; 4],
+    sport0: u16,
+    sport1: u16,
+    dport0: u16,
+    dport1: u16,
+    proto: u8,
+    dir: u8,
+    action: u8,
+    pad: u8,
+    match_mark: u32,
+    match_mask: u32,
+    set_mark: u32,
+    set_mask: u32,
 }
 
 #[repr(C)]
@@ -144,6 +172,7 @@ unsafe impl Pod for DnatKey {}
 unsafe impl Pod for DnatVal {}
 unsafe impl Pod for Dnat6Val {}
 unsafe impl Pod for FilterRule {}
+unsafe impl Pod for Filter6Rule {}
 unsafe impl Pod for CtKey {}
 unsafe impl Pod for CtVal {}
 unsafe impl Pod for Ct6Key {}
@@ -151,12 +180,16 @@ unsafe impl Pod for Ct6Val {}
 
 pub struct Attached {
     bpf: Ebpf,
+    _filter6_egress: Option<SchedClassifierLink>,
+    _filter6_ingress: Option<SchedClassifierLink>,
     _egress: SchedClassifierLink,
     _ingress: SchedClassifierLink,
     _egress6: Option<SchedClassifierLink>,
     _ingress6: Option<SchedClassifierLink>,
     dnat_keys: Vec<DnatKey>,
     dnat6_keys: Vec<DnatKey>,
+    ext_ip: u32,
+    ext_ip6: [u32; 4],
     lpm_src: Vec<(u32, u32)>,
     lpm_nsrc: Vec<(u32, u32)>,
     lpm_ndst: Vec<(u32, u32)>,
@@ -166,7 +199,7 @@ pub struct Attached {
 }
 
 impl Attached {
-    pub fn open(iface: &str, l3_off: u32) -> Result<Self> {
+    pub fn open(iface: &str, l3_off: u32, filter6: bool) -> Result<Self> {
         if let Err(err) = qdisc_add_clsact(iface) {
             let text = err.to_string();
             if !text.to_lowercase().contains("exist") {
@@ -175,12 +208,14 @@ impl Attached {
         }
         let aligned = BPF_OBJ.to_vec();
         let mut bpf = Ebpf::load(&aligned).map_err(|err| anyhow::anyhow!("{err:?}"))?;
-        let (egress_name, ingress_name, egress6, ingress6) = if l3_off == 0 {
+        let (egress_name, ingress_name, egress6, ingress6, filter6_eg, filter6_in) = if l3_off == 0 {
             (
                 "craba_egress_l3",
                 "craba_ingress_l3",
                 "craba_egress6_l3",
                 "craba_ingress6_l3",
+                "craba_filter6_egress_l3",
+                "craba_filter6_ingress_l3",
             )
         } else {
             (
@@ -188,7 +223,34 @@ impl Attached {
                 "craba_ingress_eth",
                 "craba_egress6_eth",
                 "craba_ingress6_eth",
+                "craba_filter6_egress_eth",
+                "craba_filter6_ingress_eth",
             )
+        };
+        /* TCX: filter first (TCX_NEXT / SHOT), then v4/v6 NAT. Only load
+         * the filter programs when this iface has v6 [[filter]] rules —
+         * a second BPF_PROG_LOAD of the noinline walk hung the 6.12/7.0
+         * verifier. Default [policy] flags still live in the NAT programs. */
+        let (filter6_egress, filter6_ingress) = if filter6 {
+            let eg = match load_attach_first(&mut bpf, filter6_eg, iface, TcAttachType::Egress) {
+                Ok(link) => Some(link),
+                Err(err) => {
+                    eprintln!("craba: ipv6 filter egress {iface} off");
+                    let _ = err;
+                    None
+                }
+            };
+            let ing = match load_attach_first(&mut bpf, filter6_in, iface, TcAttachType::Ingress) {
+                Ok(link) => Some(link),
+                Err(err) => {
+                    eprintln!("craba: ipv6 filter ingress {iface} off");
+                    let _ = err;
+                    None
+                }
+            };
+            (eg, ing)
+        } else {
+            (None, None)
         };
         let egress = load_attach(&mut bpf, egress_name, iface, TcAttachType::Egress)?;
         let ingress = load_attach(&mut bpf, ingress_name, iface, TcAttachType::Ingress)?;
@@ -210,12 +272,16 @@ impl Attached {
         };
         Ok(Self {
             bpf,
+            _filter6_egress: filter6_egress,
+            _filter6_ingress: filter6_ingress,
             _egress: egress,
             _ingress: ingress,
             _egress6: egress6,
             _ingress6: ingress6,
             dnat_keys: Vec::new(),
             dnat6_keys: Vec::new(),
+            ext_ip: 0,
+            ext_ip6: [0; 4],
             lpm_src: Vec::new(),
             lpm_nsrc: Vec::new(),
             lpm_ndst: Vec::new(),
@@ -275,12 +341,15 @@ impl Attached {
         if let Some(ip6) = addr6 {
             ext_ip6 = ip6_words(ip6);
         }
+        self.ext_ip = raw_ip(addr);
+        self.ext_ip6 = ext_ip6;
         let cfg = Cfg {
             ext_ip: raw_ip(addr),
             gen,
             l3_off,
             flags,
             nfilter: spec.filters.len() as u32,
+            nfilter6: spec.filters6.len() as u32,
             tcp_sec: spec.tcp_sec,
             udp_sec: spec.udp_sec,
             syn_sec: spec.syn_sec,
@@ -291,6 +360,7 @@ impl Attached {
         cfg_map.set(0, cfg, 0).context("set cfg")?;
 
         self.write_filters(&spec.filters)?;
+        self.write_filters6(&spec.filters6)?;
         self.write_lpm("masq_src", &spec.masq_from)?;
         self.write_lpm("nomask_src", &spec.nomask_from)?;
         self.write_lpm("nomask_dst", &spec.nomask_to)?;
@@ -338,7 +408,10 @@ impl Attached {
                 dir: f.dir,
                 action: f.action,
                 pad: 0,
-                _pad: 0,
+                match_mark: f.match_mark,
+                match_mask: f.match_mask,
+                set_mark: f.set_mark,
+                set_mask: f.set_mask,
             };
             map.set(i as u32, rule, 0)?;
         }
@@ -355,9 +428,61 @@ impl Attached {
             dir: 0,
             action: 0,
             pad: 0,
-            _pad: 0,
+            match_mark: 0,
+            match_mask: 0,
+            set_mark: 0,
+            set_mask: 0,
         };
         for i in filters.len()..64 {
+            let _ = map.set(i as u32, empty, 0);
+        }
+        Ok(())
+    }
+
+    fn write_filters6(&mut self, filters: &[CompiledFilter6]) -> Result<()> {
+        let mut map = Array::<_, Filter6Rule>::try_from(
+            self.bpf.map_mut("filter6_map").context("filter6_map")?,
+        )?;
+        for (i, f) in filters.iter().enumerate() {
+            let rule = Filter6Rule {
+                from: f.from,
+                from_mask: f.from_mask,
+                to: f.to,
+                to_mask: f.to_mask,
+                sport0: f.sport0,
+                sport1: f.sport1,
+                dport0: f.dport0,
+                dport1: f.dport1,
+                proto: f.proto,
+                dir: f.dir,
+                action: f.action,
+                pad: 0,
+                match_mark: f.match_mark,
+                match_mask: f.match_mask,
+                set_mark: f.set_mark,
+                set_mask: f.set_mask,
+            };
+            map.set(i as u32, rule, 0)?;
+        }
+        let empty = Filter6Rule {
+            from: [0; 4],
+            from_mask: [0; 4],
+            to: [0; 4],
+            to_mask: [0; 4],
+            sport0: 0,
+            sport1: 0,
+            dport0: 0,
+            dport1: 0,
+            proto: 0,
+            dir: 0,
+            action: 0,
+            pad: 0,
+            match_mark: 0,
+            match_mask: 0,
+            set_mark: 0,
+            set_mask: 0,
+        };
+        for i in filters.len()..16 {
             let _ = map.set(i as u32, empty, 0);
         }
         Ok(())
@@ -395,6 +520,7 @@ impl Attached {
             self.bpf.map_mut("dnat_map").context("dnat_map")?,
         )?;
         let mut next = Vec::new();
+        let mut removed = Vec::new();
         for map in maps {
             let key = DnatKey {
                 proto: map.proto,
@@ -417,13 +543,19 @@ impl Attached {
                 from_net,
                 from_mask,
             };
+            if let Ok(old) = dnat.get(&key, 0) {
+                if old != val {
+                    removed.push((key, old.ip, old.port));
+                }
+            }
             dnat.insert(key, val, 0).context("insert dnat")?;
             next.push(key);
         }
-        let mut removed = Vec::new();
         for key in &self.dnat_keys {
             if !next.contains(key) {
-                removed.push(*key);
+                if let Ok(val) = dnat.get(key, 0) {
+                    removed.push((*key, val.ip, val.port));
+                }
                 let _ = dnat.remove(key);
             }
         }
@@ -435,7 +567,8 @@ impl Attached {
         Ok(())
     }
 
-    fn purge_ct(&mut self, removed: &[DnatKey]) {
+    fn purge_ct(&mut self, removed: &[(DnatKey, u32, u16)]) {
+        let ext_ip = self.ext_ip;
         let Ok(mut ct) = BpfHash::<_, CtKey, CtVal>::try_from(self.bpf.map_mut("ct_map").unwrap())
         else {
             return;
@@ -448,10 +581,17 @@ impl Attached {
             let Ok(val) = ct.get(&key, 0) else {
                 continue;
             };
-            for rk in removed {
-                if key.proto == rk.proto
-                    && (key.dport == rk.port || (val.do_src != 0 && val.new_sport == rk.port))
-                {
+            for (rk, ip, port) in removed {
+                let forward = key.dport == rk.port
+                    && key.dst == ext_ip
+                    && val.new_dst == *ip
+                    && val.new_dport == *port;
+                let reverse = val.do_src != 0
+                    && key.src == *ip
+                    && key.sport == *port
+                    && val.new_src == ext_ip
+                    && val.new_sport == rk.port;
+                if key.proto == rk.proto && (forward || reverse) {
                     dead.push(key);
                     break;
                 }
@@ -494,6 +634,7 @@ impl Attached {
             self.bpf.map_mut("dnat6_map").context("dnat6_map")?,
         )?;
         let mut next = Vec::new();
+        let mut removed = Vec::new();
         for map in maps {
             let key = DnatKey {
                 proto: map.proto,
@@ -518,13 +659,19 @@ impl Attached {
                 from_net,
                 from_mask,
             };
+            if let Ok(old) = dnat.get(&key, 0) {
+                if old != val {
+                    removed.push((key, old.ip, old.port));
+                }
+            }
             dnat.insert(key, val, 0)?;
             next.push(key);
         }
-        let mut removed = Vec::new();
         for key in &self.dnat6_keys {
             if !next.contains(key) {
-                removed.push(*key);
+                if let Ok(val) = dnat.get(key, 0) {
+                    removed.push((*key, val.ip, val.port));
+                }
                 let _ = dnat.remove(key);
             }
         }
@@ -536,7 +683,8 @@ impl Attached {
         Ok(())
     }
 
-    fn purge_ct6(&mut self, removed: &[DnatKey]) {
+    fn purge_ct6(&mut self, removed: &[(DnatKey, [u32; 4], u16)]) {
+        let ext_ip6 = self.ext_ip6;
         let Ok(mut ct) = BpfHash::<_, Ct6Key, Ct6Val>::try_from(self.bpf.map_mut("ct6_map").unwrap())
         else {
             return;
@@ -549,10 +697,17 @@ impl Attached {
             let Ok(val) = ct.get(&key, 0) else {
                 continue;
             };
-            for rk in removed {
-                if key.proto == rk.proto
-                    && (key.dport == rk.port || (val.do_src != 0 && val.new_sport == rk.port))
-                {
+            for (rk, ip, port) in removed {
+                let forward = key.dport == rk.port
+                    && key.dst == ext_ip6
+                    && val.new_dst == *ip
+                    && val.new_dport == *port;
+                let reverse = val.do_src != 0
+                    && key.src == *ip
+                    && key.sport == *port
+                    && val.new_src == ext_ip6
+                    && val.new_sport == rk.port;
+                if key.proto == rk.proto && (forward || reverse) {
                     dead.push(key);
                     break;
                 }
@@ -674,6 +829,30 @@ fn load_attach(
     let id = program
         .attach(iface, kind)
         .with_context(|| format!("attach {name} to {iface}"))?;
+    program
+        .take_link(id)
+        .with_context(|| format!("take {name} link"))
+}
+
+fn load_attach_first(
+    bpf: &mut Ebpf,
+    name: &str,
+    iface: &str,
+    kind: TcAttachType,
+) -> Result<SchedClassifierLink> {
+    let program: &mut SchedClassifier = bpf
+        .program_mut(name)
+        .with_context(|| format!("program {name}"))?
+        .try_into()
+        .with_context(|| format!("{name} is not a tc classifier"))?;
+    program.load().with_context(|| format!("load {name}"))?;
+    let id = program
+        .attach_with_options(
+            iface,
+            kind,
+            TcAttachOptions::TcxOrder(LinkOrder::first()),
+        )
+        .with_context(|| format!("attach {name} first on {iface}"))?;
     program
         .take_link(id)
         .with_context(|| format!("take {name} link"))

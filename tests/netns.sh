@@ -29,9 +29,16 @@ cleanup() {
     kill_tree "${UDP_PID:-}"
     kill_tree "${TUN_PID:-}"
     kill_tree "${HOSTHTTP_PID:-}"
+    kill_tree "${MARK_PID:-}"
+    rm -f /tmp/craba-mark
+    ip netns exec krt iptables -t mangle -D PREROUTING -i r-lan -p udp --dport 9999 -j MARK --set-mark 0x200 2>/dev/null
     if [[ "$status" -ne 0 && -f "${WORKDIR:-}/tun.err" ]]; then
         echo "---- tun.err ----"
         cat "$WORKDIR/tun.err"
+    fi
+    if [[ "$status" -ne 0 && -f "${LOG:-}" ]]; then
+        echo "---- craba.log (tail) ----"
+        tail -n 80 "$LOG"
     fi
     ip netns del klan 2>/dev/null
     ip netns del kwan 2>/dev/null
@@ -394,6 +401,94 @@ mv "$DIR/r-wan.toml.tmp" "$DIR/r-wan.toml"
 sleep 0.6
 ns klan ping -6 -c 1 -W 2 -I fd00:1::2 fd00:2::2
 
+echo "ipv6 filter deny forwarded ping6"
+cat > "$DIR/r-wan.toml.tmp" <<'EOF'
+[nat]
+masquerade = true
+masquerade6 = true
+
+[[filter]]
+action = "deny"
+dir = "egress"
+from = "::/0"
+to = "fd00:2::2/128"
+proto = "icmp"
+
+[[map]]
+proto = "tcp"
+ext = "8080"
+dst = "10.1.0.2:80"
+EOF
+mv "$DIR/r-wan.toml.tmp" "$DIR/r-wan.toml"
+sleep 0.8
+if ns klan ping -6 -c 1 -W 1 -I fd00:1::2 fd00:2::2; then
+    echo "ping6 should have been denied by v6 filter"
+    exit 1
+fi
+cat > "$DIR/r-wan.toml.tmp" <<'EOF'
+[nat]
+masquerade = true
+masquerade6 = true
+
+[[map]]
+proto = "tcp"
+ext = "8080"
+dst = "10.1.0.2:80"
+EOF
+mv "$DIR/r-wan.toml.tmp" "$DIR/r-wan.toml"
+sleep 0.8
+ns klan ping -6 -c 1 -W 2 -I fd00:1::2 fd00:2::2
+
+echo "ipv6 map allow_from"
+cat > "$DIR/r-wan.toml.tmp" <<'EOF'
+[nat]
+masquerade = true
+masquerade6 = true
+
+[[map]]
+proto = "tcp"
+ext = "8080"
+dst = "10.1.0.2:80"
+
+[[map6]]
+proto = "udp"
+ext = "9006"
+dst = "fd00:1::2"
+dport = "9006"
+allow_from = ["fd00:2::2/128"]
+EOF
+mv "$DIR/r-wan.toml.tmp" "$DIR/r-wan.toml"
+sleep 0.8
+rm -f /tmp/craba-udp6
+ns klan python3 -u - <<'PY' >/dev/null 2>&1 &
+import socket
+s = socket.socket(socket.AF_INET6, socket.SOCK_DGRAM)
+s.bind(("fd00:1::2", 9006))
+s.settimeout(4)
+open("/tmp/craba-udp6", "w").write("none")
+try:
+    data, addr = s.recvfrom(64)
+    s.sendto(b"ok6:" + data, addr)
+    open("/tmp/craba-udp6", "w").write("got")
+except Exception:
+    pass
+PY
+UDP6_PID=$!
+sleep 0.3
+got=$(ns kwan python3 -c 'import socket;s=socket.socket(socket.AF_INET6,socket.SOCK_DGRAM);s.bind(("fd00:2::2",0));s.settimeout(3);s.sendto(b"a",("fd00:2::1",9006));print(s.recv(64).decode())')
+echo "udp6-allow $got"
+echo "$got" | grep -q ok6:
+ns kwan ip addr add fd00:2::3/64 dev w-eth nodad
+ns kwan python3 -c 'import socket,sys;s=socket.socket(socket.AF_INET6,socket.SOCK_DGRAM);s.bind(("fd00:2::3",0));s.settimeout(1);s.sendto(b"b",("fd00:2::1",9006));
+try:
+    print("udp6-deny", s.recv(64)); sys.exit("allow_from leaked")
+except socket.timeout:
+    print("udp6-deny timeout")'
+wait "$UDP6_PID" || true
+kill_tree "${UDP6_PID:-}" || true
+rm -f /tmp/craba-udp6
+ns kwan ip addr del fd00:2::3/64 dev w-eth || true
+
 echo "ipv6 ingress deny still reaches second addr"
 ns krt ip addr add fd00:2::9/64 dev r-wan nodad
 cat > "$DIR/r-wan.toml.tmp" <<'EOF'
@@ -553,6 +648,27 @@ echo "icmp-err $got"
 test "$got" = ok
 rm -f /tmp/craba-icmp-err
 
+echo "icmp error reaches client end to end"
+icmp_e2e=$(ns klan python3 - <<'PY'
+import socket
+s = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+s.settimeout(2)
+s.connect(("10.2.0.2", 1))
+s.send(b"x")
+try:
+    s.recv(64)
+    print("noerror")
+except ConnectionRefusedError:
+    print("refused")
+except socket.timeout:
+    print("timeout")
+except Exception as exc:
+    print("other:" + type(exc).__name__)
+PY
+)
+echo "icmp-e2e $icmp_e2e"
+test "$icmp_e2e" = refused
+
 echo "egress deny drops icmp error"
 cat > "$DIR/r-wan.toml.tmp" <<'EOF'
 [nat]
@@ -704,6 +820,262 @@ ns klan ping -c 1 -W 3 10.9.0.2
 wait "$TUN_PID"
 TUN_PID=
 grep -q replied "$WORKDIR/tun.err"
+
+echo "unknown L4 fail-closed"
+cat > "$DIR/r-wan.toml.tmp" <<'EOF'
+[nat]
+masquerade = true
+masquerade6 = true
+EOF
+mv "$DIR/r-wan.toml.tmp" "$DIR/r-wan.toml"
+sleep 0.8
+rm -f /tmp/craba-gre
+ns kwan python3 -u - <<'PY' >/dev/null 2>&1 &
+import socket
+s = socket.socket(socket.AF_INET, socket.SOCK_RAW, 47)
+s.settimeout(2)
+open("/tmp/craba-gre", "w").write("none")
+try:
+    data, addr = s.recvfrom(256)
+    open("/tmp/craba-gre", "w").write("got:" + addr[0])
+except Exception:
+    pass
+PY
+GRE_PID=$!
+sleep 0.2
+ns klan python3 - <<'PY'
+import socket
+s = socket.socket(socket.AF_INET, socket.SOCK_RAW, 47)
+s.sendto(b"\x00" * 8, ("10.2.0.2", 0))
+PY
+wait "$GRE_PID" || true
+echo "gre $(cat /tmp/craba-gre 2>/dev/null)"
+test "$(cat /tmp/craba-gre 2>/dev/null)" = none
+rm -f /tmp/craba-gre
+kill_tree "${GRE_PID:-}" || true
+
+echo "same ext_port dst change purges conntrack"
+cat > "$DIR/r-wan.toml.tmp" <<'EOF'
+[nat]
+masquerade = true
+
+[[map]]
+proto = "udp"
+ext = "9002"
+dst = "10.1.0.2:9002"
+EOF
+mv "$DIR/r-wan.toml.tmp" "$DIR/r-wan.toml"
+sleep 1
+rm -f /tmp/craba-udp3
+ns klan python3 -u - <<'PY' >"$WORKDIR/udp9002.log" 2>&1 &
+import socket
+s = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+s.bind(("10.1.0.2", 9002))
+s.settimeout(6)
+open("/tmp/craba-udp3", "w").write("none")
+try:
+    data, addr = s.recvfrom(64)
+    s.sendto(b"one:" + data, addr)
+    s.settimeout(2)
+    s.recvfrom(64)
+    open("/tmp/craba-udp3", "w").write("got2")
+except Exception:
+    pass
+PY
+UDP3_PID=$!
+sleep 0.3
+got=$(ns kwan python3 -c 'import socket;s=socket.socket(socket.AF_INET,socket.SOCK_DGRAM);s.settimeout(3);s.sendto(b"a",("10.2.0.1",9002));print(s.recv(64).decode())')
+echo "udp-dst1 $got"
+echo "$got" | grep -q one:
+cat > "$DIR/r-wan.toml.tmp" <<'EOF'
+[nat]
+masquerade = true
+
+[[map]]
+proto = "udp"
+ext = "9002"
+dst = "10.1.0.2:9003"
+EOF
+mv "$DIR/r-wan.toml.tmp" "$DIR/r-wan.toml"
+sleep 1
+ns kwan python3 -c 'import socket;s=socket.socket(socket.AF_INET,socket.SOCK_DGRAM);s.settimeout(1);s.sendto(b"b",("10.2.0.1",9002));
+import sys
+try:
+    print("udp-dst2", s.recv(64))
+    sys.exit("old backend still mapped")
+except socket.timeout:
+    print("udp-dst2 timeout")'
+wait "$UDP3_PID" || true
+echo "klan-dst $(cat /tmp/craba-udp3 2>/dev/null)"
+test "$(cat /tmp/craba-udp3 2>/dev/null)" = none
+rm -f /tmp/craba-udp3
+kill_tree "${UDP3_PID:-}" || true
+
+echo "redirect target enroll detaches old redirect"
+cat > "$DIR/r-wan.toml.tmp" <<'EOF'
+[nat]
+masquerade = true
+redirect_from = ["r-lan"]
+
+[[map]]
+proto = "tcp"
+ext = "8080"
+dst = "10.1.0.2:80"
+EOF
+mv "$DIR/r-wan.toml.tmp" "$DIR/r-wan.toml"
+python3 - <<PY
+import socket, time
+def status():
+    s = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+    s.connect("$DIR/craba.sock")
+    s.sendall(b"STATUS\n")
+    return s.recv(8192).decode()
+out = ""
+for _ in range(80):
+    out = status()
+    if "redirect=r-lan" in out:
+        break
+    time.sleep(0.25)
+else:
+    print(out)
+    raise SystemExit("r-lan redirect did not attach again")
+PY
+cat > "$DIR/r-lan.toml.tmp" <<'EOF'
+[nat]
+masquerade = false
+EOF
+mv "$DIR/r-lan.toml.tmp" "$DIR/r-lan.toml"
+python3 - <<PY
+import socket, time
+def status():
+    s = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+    s.connect("$DIR/craba.sock")
+    s.sendall(b"STATUS\n")
+    return s.recv(8192).decode()
+out = ""
+for _ in range(80):
+    out = status()
+    if "redirect=r-lan" not in out and "r-lan addr=" in out:
+        print(out)
+        break
+    time.sleep(0.25)
+else:
+    print(out)
+    raise SystemExit("redirect still listed after enroll")
+PY
+rm -f "$DIR/r-lan.toml"
+cat > "$DIR/r-wan.toml.tmp" <<'EOF'
+[nat]
+masquerade = true
+EOF
+mv "$DIR/r-wan.toml.tmp" "$DIR/r-wan.toml"
+python3 - <<PY
+import socket, time
+def status():
+    s = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+    s.connect("$DIR/craba.sock")
+    s.sendall(b"STATUS\n")
+    return s.recv(8192).decode()
+out = ""
+for _ in range(80):
+    out = status()
+    if "r-lan" not in out:
+        break
+    time.sleep(0.25)
+else:
+    print(out)
+    raise SystemExit("r-lan still listed after unenroll")
+PY
+
+echo "filter set_mark then fwmark blackhole"
+ns krt ip rule add fwmark 0x200 lookup 111 pref 50
+ns krt ip route add blackhole default table 111
+ns kwan ip route replace 10.1.0.0/24 via 10.2.0.1
+cat > "$DIR/r-wan.toml.tmp" <<'EOF'
+[nat]
+masquerade = true
+nomask_from = ["10.1.0.0/24"]
+
+[[filter]]
+action = "mark"
+dir = "ingress"
+from = "10.2.0.0/24"
+proto = "icmp"
+set_mark = "0x200"
+EOF
+mv "$DIR/r-wan.toml.tmp" "$DIR/r-wan.toml"
+sleep 0.8
+if ns kwan ping -c 1 -W 1 10.1.0.2; then
+    echo "marked icmp should have hit fwmark blackhole"
+    exit 1
+fi
+cat > "$DIR/r-wan.toml.tmp" <<'EOF'
+[nat]
+masquerade = true
+nomask_from = ["10.1.0.0/24"]
+EOF
+mv "$DIR/r-wan.toml.tmp" "$DIR/r-wan.toml"
+sleep 0.8
+ns kwan ping -c 1 -W 2 10.1.0.2
+ns krt ip rule del pref 50
+ns krt ip route del blackhole default table 111 || true
+ns kwan ip route del 10.1.0.0/24 via 10.2.0.1 || true
+
+echo "filter deny by skb mark"
+cat > "$DIR/r-wan.toml.tmp" <<'EOF'
+[nat]
+masquerade = true
+
+[[filter]]
+action = "deny"
+dir = "egress"
+proto = "udp"
+dport = ["9999"]
+mark = "0x200"
+EOF
+mv "$DIR/r-wan.toml.tmp" "$DIR/r-wan.toml"
+sleep 0.8
+# veth scrubs SO_MARK across netns; set the mark in krt before WAN egress.
+ns krt iptables -t mangle -A PREROUTING -i r-lan -p udp --dport 9999 -j MARK --set-mark 0x200
+ns kwan python3 -u - <<'PY' >"$WORKDIR/udp9999.log" 2>&1 &
+import socket
+s = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+s.bind(("10.2.0.2", 9999))
+s.settimeout(4)
+open("/tmp/craba-mark", "w").write("none")
+try:
+    data, addr = s.recvfrom(64)
+    open("/tmp/craba-mark", "w").write(data.decode())
+except Exception:
+    pass
+PY
+MARK_PID=$!
+sleep 0.2
+ns klan python3 - <<'PY'
+import socket
+s = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+s.sendto(b"marked", ("10.2.0.2", 9999))
+PY
+sleep 0.4
+if [[ "$(cat /tmp/craba-mark 2>/dev/null)" == "marked" ]]; then
+    echo "udp with fwmark 0x200 should have been denied"
+    ns krt iptables -t mangle -D PREROUTING -i r-lan -p udp --dport 9999 -j MARK --set-mark 0x200 || true
+    kill_tree "${MARK_PID:-}" || true
+    rm -f /tmp/craba-mark
+    exit 1
+fi
+ns krt iptables -t mangle -D PREROUTING -i r-lan -p udp --dport 9999 -j MARK --set-mark 0x200
+ns klan python3 - <<'PY'
+import socket
+s = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+s.sendto(b"plain", ("10.2.0.2", 9999))
+PY
+wait "$MARK_PID" || true
+got=$(cat /tmp/craba-mark 2>/dev/null)
+echo "udp-mark $got"
+test "$got" = "plain"
+rm -f /tmp/craba-mark
+kill_tree "${MARK_PID:-}" || true
 
 echo "detach exit, return path disappears"
 rm -f "$DIR/r-wan.toml"

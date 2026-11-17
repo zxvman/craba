@@ -11,6 +11,7 @@ use std::env;
 use std::fs::{self, File, OpenOptions};
 use std::io::{self, Write};
 use std::net::{Ipv4Addr, Ipv6Addr};
+use std::os::unix::fs::MetadataExt;
 use std::os::unix::io::AsRawFd;
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
@@ -93,18 +94,28 @@ fn run() -> Result<()> {
     log("ready");
 
     let mut live: HashMap<String, Live> = HashMap::new();
+    let mut cache = ReconcileCache {
+        inspect_due: true,
+        ..Default::default()
+    };
     while !stop.load(Ordering::Relaxed) {
-        if let Err(err) = reconcile(&dir, &mut live, &overlay, &snap) {
+        if let Err(err) = reconcile(&dir, &mut live, &overlay, &snap, &mut cache) {
             eprintln!("craba: {err:#}");
             let _ = io::stderr().flush();
         }
+        cache.inspect_due = wake.is_none();
         if stop.load(Ordering::Relaxed) {
             break;
         }
         if let Some(watch) = wake.as_mut() {
-            if let Err(err) = watch.wait(Duration::from_millis(500)) {
-                eprintln!("craba: watch: {err:#}");
-                wake = None;
+            match watch.wait(Duration::from_millis(500)) {
+                Ok(true) => cache.inspect_due = true,
+                Ok(false) => {}
+                Err(err) => {
+                    eprintln!("craba: watch: {err:#}");
+                    wake = None;
+                    cache.inspect_due = true;
+                }
             }
         } else {
             for _ in 0..5 {
@@ -182,12 +193,7 @@ craba 常驻监视接管目录里的网卡，只做包的搬运。
     );
 }
 
-fn take_lock(dir: &Path) -> Result<File> {
-    let path = if dir == Path::new(config::DEFAULT_DIR) {
-        PathBuf::from("/run/craba.lock")
-    } else {
-        dir.join(".craba.lock")
-    };
+fn flock_exclusive(path: &Path) -> Result<File> {
     if let Some(parent) = path.parent() {
         fs::create_dir_all(parent).ok();
     }
@@ -195,7 +201,7 @@ fn take_lock(dir: &Path) -> Result<File> {
         .create(true)
         .read(true)
         .write(true)
-        .open(&path)
+        .open(path)
         .with_context(|| format!("open {}", path.display()))?;
     let rc = unsafe { libc::flock(file.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) };
     if rc != 0 {
@@ -204,20 +210,66 @@ fn take_lock(dir: &Path) -> Result<File> {
     Ok(file)
 }
 
+fn take_lock(dir: &Path) -> Result<Vec<File>> {
+    let mut held = Vec::new();
+    match fs::metadata("/proc/self/ns/net") {
+        Ok(meta) => {
+            let path = PathBuf::from(format!("/run/craba/ns-{}.lock", meta.ino()));
+            match flock_exclusive(&path) {
+                Ok(file) => held.push(file),
+                Err(err) => eprintln!("craba: netns lock off: {err:#}"),
+            }
+        }
+        Err(err) => eprintln!("craba: netns lock off: {err}"),
+    }
+    let path = if dir == Path::new(config::DEFAULT_DIR) {
+        PathBuf::from("/run/craba.lock")
+    } else {
+        dir.join(".craba.lock")
+    };
+    held.push(flock_exclusive(&path)?);
+    Ok(held)
+}
+
+#[derive(Default)]
+struct ReconcileCache {
+    links: HashMap<String, Presence>,
+    last_rules: Vec<(String, FromRule)>,
+    last_routes: Vec<(String, OwnedRoute)>,
+    inspect_due: bool,
+}
+
+impl ReconcileCache {
+    fn inspect(&mut self, name: &str) -> Result<Presence> {
+        if !self.inspect_due {
+            if let Some(p) = self.links.get(name) {
+                return Ok(p.clone());
+            }
+        }
+        let p = inspect(name)?;
+        self.links.insert(name.to_string(), p.clone());
+        Ok(p)
+    }
+}
+
 fn reconcile(
     dir: &PathBuf,
     live: &mut HashMap<String, Live>,
     overlay: &Mutex<Overlay>,
     snap: &Mutex<Snapshot>,
+    cache: &mut ReconcileCache,
 ) -> Result<()> {
     let specs = load_dir(dir)?;
     let extra_all = overlay.lock().unwrap().clone();
     let mut ready: HashMap<String, (IfaceSpec, link::LinkAddr)> = HashMap::new();
     let mut rule_inputs: Vec<(String, FromRule)> = Vec::new();
     let mut route_inputs: Vec<(String, OwnedRoute)> = Vec::new();
+    if cache.inspect_due {
+        cache.links.clear();
+    }
 
     for spec in specs {
-        match inspect(&spec.name) {
+        match cache.inspect(&spec.name) {
             Err(err) => {
                 eprintln!("craba: skip {}: {err:#}", spec.name);
                 continue;
@@ -236,7 +288,24 @@ fn reconcile(
                         .cloned()
                         .map(|route| (spec.name.clone(), route)),
                 );
+                if info.v4_addrs.len() > 1 {
+                    eprintln!(
+                        "craba: {}: {} IPv4 addresses {:?}; SNAT uses first {}",
+                        spec.name,
+                        info.v4_addrs.len(),
+                        info.v4_addrs,
+                        info.addr
+                            .map(|a| a.to_string())
+                            .unwrap_or_else(|| "none".into())
+                    );
+                }
                 if let AddrMode::Fixed(ip) = spec.addr {
+                    if !info.v4_addrs.contains(&ip) {
+                        eprintln!(
+                            "craba: {}: addr={ip} is not on the NIC {:?}",
+                            spec.name, info.v4_addrs
+                        );
+                    }
                     info.addr = Some(ip);
                 }
                 if info.addr.is_some() || info.addr6.is_some() {
@@ -246,8 +315,13 @@ fn reconcile(
         }
     }
 
-    if let Err(err) = sync(&assign_rules(&rule_inputs), &desired_routes(&route_inputs)) {
-        eprintln!("craba: routes: {err:#}");
+    if rule_inputs != cache.last_rules || route_inputs != cache.last_routes {
+        if let Err(err) = sync(&assign_rules(&rule_inputs), &desired_routes(&route_inputs)) {
+            eprintln!("craba: routes: {err:#}");
+        } else {
+            cache.last_rules = rule_inputs;
+            cache.last_routes = route_inputs;
+        }
     }
 
     let gone: Vec<String> = live
@@ -270,6 +344,10 @@ fn reconcile(
         };
         let extra = extra_all.maps.get(&name).cloned().unwrap_or_default();
         let extra6 = extra_all.maps6.get(&name).cloned().unwrap_or_default();
+        /* Load the v6 filter classifier on the first attached iface
+         * (and on any iface that already has v6 [[filter]]). A second
+         * BPF_PROG_LOAD of that program hangs the 7.0 verifier. */
+        let want_filter6 = !spec.filters6.is_empty() || live.is_empty();
         let recreate = live
             .get(&name)
             .is_some_and(|item| item.l3_off != addr.l3_off);
@@ -278,7 +356,11 @@ fn reconcile(
             log(format!("detached {name}"));
         }
         if !live.contains_key(&name) {
-            match Attached::open(&name, addr.l3_off) {
+            log(format!(
+                "opening {name} l3_off={} filter6={want_filter6}",
+                addr.l3_off
+            ));
+            match Attached::open(&name, addr.l3_off, want_filter6) {
                 Ok(attached) => {
                     live.insert(
                         name.clone(),
@@ -347,15 +429,25 @@ fn reconcile(
                 item.gen,
                 spec.maps.len() + extra.len() + spec.maps6.len() + extra6.len()
             ));
+        }
+        {
+            let spec = item.spec.clone();
+            let extra = item.extra.clone();
+            let extra6 = item.extra6.clone();
+            let v4 = item.addr;
+            let addr6 = item.addr6;
+            let gen = item.gen;
             if let Err(err) = sync_redirects(
                 item,
                 &spec,
                 v4,
-                addr.addr6,
-                item.gen,
+                addr6,
+                gen,
                 &extra,
                 &extra6,
                 &enrolled,
+                cache,
+                need,
             ) {
                 eprintln!("craba: redirect {name}: {err:#}");
             }
@@ -377,6 +469,16 @@ fn reconcile(
                 item.stats = stats;
             }
         }
+    }
+    let owned: HashSet<String> = live.keys().cloned().collect();
+    for (owner, item) in live.iter_mut() {
+        item.redirects.retain(|n, _| {
+            let keep = !owned.contains(n);
+            if !keep {
+                log(format!("detached {n} redirect-for {owner}"));
+            }
+            keep
+        });
     }
     let mut ifaces = Vec::new();
     for (name, item) in live.iter() {
@@ -412,6 +514,8 @@ fn sync_redirects(
     extra: &[config::PortMap],
     extra6: &[config::PortMap6],
     enrolled: &HashSet<String>,
+    cache: &mut ReconcileCache,
+    refresh: bool,
 ) -> Result<()> {
     let want: std::collections::HashSet<String> = spec
         .redirect_from
@@ -419,13 +523,19 @@ fn sync_redirects(
         .filter(|n| *n != &spec.name)
         .cloned()
         .collect();
-    item.redirects.retain(|n, _| want.contains(n));
+    item.redirects.retain(|n, _| {
+        let keep = want.contains(n) && !enrolled.contains(n);
+        if !keep {
+            log(format!("detached {n} redirect-for {}", spec.name));
+        }
+        keep
+    });
     for ifname in &want {
         if enrolled.contains(ifname) {
             eprintln!("craba: skip redirect {ifname}: has its own takeover file");
             continue;
         }
-        let info = match inspect(ifname)? {
+        let info = match cache.inspect(ifname)? {
             Presence::Present(info) => info,
             Presence::Missing => continue,
         };
@@ -437,13 +547,17 @@ fn sync_redirects(
         let Some(self_ip) = info.addr else {
             continue;
         };
-        if !item.redirects.contains_key(ifname) {
-            let attached = Attached::open(ifname, l3)?;
+        let fresh = !item.redirects.contains_key(ifname);
+        if fresh {
+            let attached = Attached::open(ifname, l3, false)?;
             log(format!(
                 "attached {ifname} redirect-for {} addr={v4} l3_off={l3}",
                 spec.name
             ));
             item.redirects.insert(ifname.clone(), attached);
+        }
+        if !fresh && !refresh {
+            continue;
         }
         let mut rspec = spec.clone();
         rspec.masquerade = false;
@@ -451,6 +565,9 @@ fn sync_redirects(
         rspec.policy_egress_deny = false;
         rspec.policy_ingress_deny = false;
         rspec.filters.clear();
+        rspec.filters6.clear();
+        /* v6 hairpin is not implemented; do not DNAT v6 on the redirect NIC. */
+        rspec.maps6.clear();
         item.redirects.get_mut(ifname).unwrap().configure(
             &rspec, v4, addr6, l3, gen, extra, extra6, true, self_ip,
         )?;

@@ -27,3 +27,17 @@ dst = "10.10.10.7:8096"
 # [iface.nat]
 # masquerade = true
 # masq_from = ["10.10.10.0/24"]
+#
+# 按 IP / 端口 / skb fwmark 拦截（deny）或打 mark。mark 写成十进制或 "0x200"。
+# [[iface.filter]]
+# action = "mark"
+# dir = "ingress"
+# from = "10.10.10.0/24"
+# set_mark = "0x200"
+#
+# [[iface.filter]]
+# action = "deny"
+# dir = "egress"
+# proto = "tcp"
+# dport = ["443"]
+# mark = "0x200"

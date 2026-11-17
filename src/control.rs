@@ -214,13 +214,20 @@ fn dispatch(line: &str, overlay: &Mutex<Overlay>, snap: &Mutex<Snapshot>) -> Str
                 "udp" => 17,
                 _ => return "err proto".into(),
             };
-            let Ok(ext_port) = ext.parse() else {
+            let Ok(ext_port) = ext.parse::<u16>() else {
                 return "err port".into();
             };
-            let Ok(internal_port) = port.parse() else {
+            let Ok(internal_port) = port.parse::<u16>() else {
                 return "err port".into();
             };
+            if ext_port == 0 || internal_port == 0 {
+                return "err port".into();
+            }
             let mut guard = overlay.lock().unwrap();
+            let snap = snap.lock().unwrap();
+            if !snap.ifaces.iter().any(|i| i.name == *iface) {
+                return format!("err iface {iface} is not attached");
+            }
             if let Ok(internal_ip) = ip.parse::<Ipv4Addr>() {
                 let maps = guard.maps.entry((*iface).to_string()).or_default();
                 maps.retain(|m| !(m.proto == proto && m.ext_port == ext_port));

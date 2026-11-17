@@ -62,6 +62,29 @@ pub struct CompiledFilter {
     pub proto: u8,
     pub dir: u8,
     pub action: u8,
+    pub match_mark: u32,
+    pub match_mask: u32,
+    pub set_mark: u32,
+    pub set_mask: u32,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CompiledFilter6 {
+    pub from: [u32; 4],
+    pub from_mask: [u32; 4],
+    pub to: [u32; 4],
+    pub to_mask: [u32; 4],
+    pub sport0: u16,
+    pub sport1: u16,
+    pub dport0: u16,
+    pub dport1: u16,
+    pub proto: u8,
+    pub dir: u8,
+    pub action: u8,
+    pub match_mark: u32,
+    pub match_mask: u32,
+    pub set_mark: u32,
+    pub set_mask: u32,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -92,6 +115,7 @@ pub struct IfaceSpec {
     pub policy_egress_deny: bool,
     pub policy_ingress_deny: bool,
     pub filters: Vec<CompiledFilter>,
+    pub filters6: Vec<CompiledFilter6>,
     pub rules: Vec<FromRule>,
     pub routes: Vec<OwnedRoute>,
     pub tcp_sec: u32,
@@ -292,15 +316,30 @@ enum Action {
 
 #[derive(Debug, Clone, Copy, Deserialize, PartialEq, Eq)]
 #[serde(rename_all = "lowercase")]
+enum FilterAction {
+    Allow,
+    Deny,
+    Mark,
+}
+
+#[derive(Debug, Clone, Copy, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "lowercase")]
 enum Direction {
     Egress,
     Ingress,
 }
 
 #[derive(Debug, Deserialize)]
+#[serde(untagged)]
+enum IntOrStr {
+    Int(u64),
+    Str(String),
+}
+
+#[derive(Debug, Deserialize)]
 #[serde(deny_unknown_fields)]
 struct FilterRule {
-    action: Action,
+    action: FilterAction,
     dir: Direction,
     #[serde(default = "any_cidr")]
     from: String,
@@ -309,6 +348,14 @@ struct FilterRule {
     proto: Option<FilterProto>,
     sport: Option<Vec<String>>,
     dport: Option<Vec<String>>,
+    #[serde(default)]
+    mark: Option<IntOrStr>,
+    #[serde(default)]
+    mark_mask: Option<IntOrStr>,
+    #[serde(default)]
+    set_mark: Option<IntOrStr>,
+    #[serde(default)]
+    set_mask: Option<IntOrStr>,
 }
 
 fn any_cidr() -> String {
@@ -509,6 +556,7 @@ fn compile_config(name: &str, cfg: IfaceConfig) -> Result<IfaceSpec> {
         policy_egress_deny: matches!(cfg.policy.egress, Action::Deny),
         policy_ingress_deny: matches!(cfg.policy.ingress, Action::Deny),
         filters: Vec::new(),
+        filters6: Vec::new(),
         rules: Vec::new(),
         routes: Vec::new(),
         tcp_sec: if cfg.nat.tcp_sec == 0 { 600 } else { cfg.nat.tcp_sec },
@@ -519,9 +567,19 @@ fn compile_config(name: &str, cfg: IfaceConfig) -> Result<IfaceSpec> {
     split_cidrs(&cfg.nat.nomask_from, &mut spec.nomask_from, &mut spec.nomask_from6)?;
     split_cidrs(&cfg.nat.nomask_to, &mut spec.nomask_to, &mut spec.nomask_to6)?;
     for filter in &cfg.filters {
-        spec.filters.extend(compile_filter(filter)?);
-        if spec.filters.len() > 64 {
-            bail!("more than 64 filter rules");
+        match compile_filter(filter)? {
+            FilterCompiled::V4(rules) => {
+                spec.filters.extend(rules);
+                if spec.filters.len() > 64 {
+                    bail!("more than 64 filter rules");
+                }
+            }
+            FilterCompiled::V6(rules) => {
+                spec.filters6.extend(rules);
+                if spec.filters6.len() > 16 {
+                    bail!("more than 16 IPv6 filter rules");
+                }
+            }
         }
     }
     for map in cfg.maps {
@@ -581,9 +639,17 @@ fn compile_config(name: &str, cfg: IfaceConfig) -> Result<IfaceSpec> {
             bail!("map6 allow_from supports at most 4 prefixes");
         }
         for offset in 0..ext_len as u16 {
+            let ext_port = ext_start + offset;
+            if spec
+                .maps6
+                .iter()
+                .any(|item| item.proto == proto && item.ext_port == ext_port)
+            {
+                bail!("duplicate map6 {}/{ext_port}", map.proto.name());
+            }
             spec.maps6.push(PortMap6 {
                 proto,
-                ext_port: ext_start + offset,
+                ext_port,
                 internal_ip: ip,
                 internal_port: int_start + offset,
                 allow_from: allow_from.clone(),
@@ -667,24 +733,130 @@ fn compile_cidr4(text: &str) -> Result<Cidr4> {
     })
 }
 
-fn compile_filter(filter: &FilterRule) -> Result<Vec<CompiledFilter>> {
-    let from = compile_cidr4(&filter.from)?;
-    let to = compile_cidr4(&filter.to)?;
+enum FilterCompiled {
+    V4(Vec<CompiledFilter>),
+    V6(Vec<CompiledFilter6>),
+}
+
+fn cidr_is_v6(text: &str) -> bool {
+    text.split_once('/')
+        .map(|(addr, _)| addr.contains(':'))
+        .unwrap_or(text.contains(':'))
+}
+
+fn parse_u32_opt(v: &Option<IntOrStr>, field: &str) -> Result<Option<u32>> {
+    match v {
+        None => Ok(None),
+        Some(IntOrStr::Int(n)) => {
+            if *n > u32::MAX as u64 {
+                bail!("{field} exceeds u32");
+            }
+            Ok(Some(*n as u32))
+        }
+        Some(IntOrStr::Str(s)) => {
+            let s = s.trim();
+            let n = if let Some(rest) = s
+                .strip_prefix("0x")
+                .or_else(|| s.strip_prefix("0X"))
+            {
+                u32::from_str_radix(rest, 16).with_context(|| format!("{field} hex"))?
+            } else {
+                s.parse::<u32>().with_context(|| field.to_string())?
+            };
+            Ok(Some(n))
+        }
+    }
+}
+
+fn compile_mark_fields(filter: &FilterRule) -> Result<(u32, u32, u32, u32)> {
+    let match_mark = parse_u32_opt(&filter.mark, "mark")?.unwrap_or(0);
+    let match_mask = match parse_u32_opt(&filter.mark_mask, "mark_mask")? {
+        Some(mask) => mask,
+        None if filter.mark.is_some() => u32::MAX,
+        None => 0,
+    };
+    let set_mark_opt = parse_u32_opt(&filter.set_mark, "set_mark")?;
+    let set_mask_opt = parse_u32_opt(&filter.set_mask, "set_mask")?;
+    let (set_mark, set_mask) = match filter.action {
+        FilterAction::Mark => {
+            if set_mark_opt.is_none() && set_mask_opt.is_none() {
+                bail!("action = \"mark\" needs set_mark or set_mask");
+            }
+            let set_mark = set_mark_opt.unwrap_or(0);
+            let set_mask = set_mask_opt.unwrap_or(u32::MAX);
+            if set_mark == 0 && set_mask == 0 {
+                bail!("action = \"mark\" needs a nonzero set_mark or set_mask");
+            }
+            (set_mark, set_mask)
+        }
+        FilterAction::Allow | FilterAction::Deny => {
+            if set_mark_opt.is_some() || set_mask_opt.is_some() {
+                bail!("set_mark/set_mask only valid with action = \"mark\"");
+            }
+            (0, 0)
+        }
+    };
+    Ok((match_mark, match_mask, set_mark, set_mask))
+}
+
+fn compile_filter(filter: &FilterRule) -> Result<FilterCompiled> {
+    let from6 = cidr_is_v6(&filter.from);
+    let to6 = cidr_is_v6(&filter.to);
+    if from6 != to6 {
+        bail!("filter from/to mix IPv4 and IPv6");
+    }
     let sports = compile_port_list(&filter.sport)?;
     let dports = compile_port_list(&filter.dport)?;
-    let proto = match filter.proto {
-        None => 0,
-        Some(FilterProto::Tcp) => 6,
-        Some(FilterProto::Udp) => 17,
-        Some(FilterProto::Icmp) => 1,
-    };
     let dir = match filter.dir {
         Direction::Egress => 1,
         Direction::Ingress => 2,
     };
     let action = match filter.action {
-        Action::Allow => 0,
-        Action::Deny => 1,
+        FilterAction::Allow => 0,
+        FilterAction::Deny => 1,
+        FilterAction::Mark => 2,
+    };
+    let (match_mark, match_mask, set_mark, set_mask) = compile_mark_fields(filter)?;
+    if from6 {
+        let from = compile_cidr6_masked(&filter.from)?;
+        let to = compile_cidr6_masked(&filter.to)?;
+        let proto = match filter.proto {
+            None => 0,
+            Some(FilterProto::Tcp) => 6,
+            Some(FilterProto::Udp) => 17,
+            Some(FilterProto::Icmp) => 58,
+        };
+        let mut out = Vec::new();
+        for sport in &sports {
+            for dport in &dports {
+                out.push(CompiledFilter6 {
+                    from: from.0,
+                    from_mask: from.1,
+                    to: to.0,
+                    to_mask: to.1,
+                    sport0: sport.0,
+                    sport1: sport.1,
+                    dport0: dport.0,
+                    dport1: dport.1,
+                    proto,
+                    dir,
+                    action,
+                    match_mark,
+                    match_mask,
+                    set_mark,
+                    set_mask,
+                });
+            }
+        }
+        return Ok(FilterCompiled::V6(out));
+    }
+    let from = compile_cidr4(&filter.from)?;
+    let to = compile_cidr4(&filter.to)?;
+    let proto = match filter.proto {
+        None => 0,
+        Some(FilterProto::Tcp) => 6,
+        Some(FilterProto::Udp) => 17,
+        Some(FilterProto::Icmp) => 1,
     };
     let mut out = Vec::new();
     for sport in &sports {
@@ -701,10 +873,36 @@ fn compile_filter(filter: &FilterRule) -> Result<Vec<CompiledFilter>> {
                 proto,
                 dir,
                 action,
+                match_mark,
+                match_mask,
+                set_mark,
+                set_mask,
             });
         }
     }
-    Ok(out)
+    Ok(FilterCompiled::V4(out))
+}
+
+fn compile_cidr6_masked(text: &str) -> Result<([u32; 4], [u32; 4])> {
+    let cidr = compile_cidr6(text)?;
+    let net = ip6_words_cfg(Ipv6Addr::from(cidr.network));
+    let mut mask = [0u8; 16];
+    let full = (cidr.prefix / 8) as usize;
+    mask[..full].fill(0xff);
+    if cidr.prefix % 8 != 0 {
+        mask[full] = 0xff << (8 - (cidr.prefix % 8));
+    }
+    Ok((net, ip6_words_cfg(Ipv6Addr::from(mask))))
+}
+
+fn ip6_words_cfg(ip: Ipv6Addr) -> [u32; 4] {
+    let o = ip.octets();
+    [
+        u32::from_ne_bytes(o[0..4].try_into().unwrap()),
+        u32::from_ne_bytes(o[4..8].try_into().unwrap()),
+        u32::from_ne_bytes(o[8..12].try_into().unwrap()),
+        u32::from_ne_bytes(o[12..16].try_into().unwrap()),
+    ]
 }
 
 fn compile_port_list(list: &Option<Vec<String>>) -> Result<Vec<(u16, u16)>> {
@@ -850,6 +1048,7 @@ fn parse_legacy(name: &str, text: &str) -> Result<IfaceSpec> {
         policy_egress_deny: false,
         policy_ingress_deny: false,
         filters: Vec::new(),
+        filters6: Vec::new(),
         rules: Vec::new(),
         routes: Vec::new(),
         tcp_sec: 600,
@@ -1216,6 +1415,127 @@ allow_from = ["fd00:2::/64"]
         assert_eq!(spec.maps6.len(), 1);
         assert_eq!(spec.maps6[0].allow_from.len(), 1);
         assert_eq!(spec.maps6[0].allow_from[0].prefix, 64);
+    }
+
+    #[test]
+    fn map6_rejects_duplicate_ext_port() {
+        let err = parse_toml(
+            "eth0",
+            r#"
+[[map6]]
+proto = "tcp"
+ext = "8080"
+dst = "fd00:1::2"
+dport = "80"
+
+[[map6]]
+proto = "tcp"
+ext = "8080"
+dst = "fd00:1::3"
+dport = "81"
+"#,
+        )
+        .unwrap_err();
+        assert!(err.to_string().contains("duplicate map6"), "{err:#}");
+    }
+
+    #[test]
+    fn v6_filter_compiles_separately() {
+        let spec = parse_toml(
+            "eth0",
+            r#"
+[[filter]]
+action = "deny"
+dir = "egress"
+from = "::/0"
+to = "fd00:2::/64"
+proto = "icmp"
+"#,
+        )
+        .unwrap();
+        assert!(spec.filters.is_empty());
+        assert_eq!(spec.filters6.len(), 1);
+        assert_eq!(spec.filters6[0].proto, 58);
+        assert_eq!(spec.filters6[0].action, 1);
+    }
+
+    #[test]
+    fn filter_mark_hex_and_match() {
+        let spec = parse_toml(
+            "eth0",
+            r#"
+[[filter]]
+action = "mark"
+dir = "ingress"
+from = "10.1.0.0/24"
+proto = "icmp"
+set_mark = "0x200"
+
+[[filter]]
+action = "deny"
+dir = "egress"
+proto = "tcp"
+dport = ["443"]
+mark = 512
+"#,
+        )
+        .unwrap();
+        assert_eq!(spec.filters.len(), 2);
+        assert_eq!(spec.filters[0].action, 2);
+        assert_eq!(spec.filters[0].set_mark, 0x200);
+        assert_eq!(spec.filters[0].set_mask, u32::MAX);
+        assert_eq!(spec.filters[0].match_mask, 0);
+        assert_eq!(spec.filters[1].action, 1);
+        assert_eq!(spec.filters[1].match_mark, 512);
+        assert_eq!(spec.filters[1].match_mask, u32::MAX);
+        assert_eq!(spec.filters[1].set_mark, 0);
+        let spec = parse_toml(
+            "eth0",
+            r#"
+[[filter]]
+action = "mark"
+dir = "egress"
+from = "::/0"
+to = "fd00:2::/64"
+set_mark = "0x10"
+set_mask = "0xff"
+mark = "0x1"
+mark_mask = "0xf"
+"#,
+        )
+        .unwrap();
+        assert_eq!(spec.filters6.len(), 1);
+        assert_eq!(spec.filters6[0].action, 2);
+        assert_eq!(spec.filters6[0].set_mark, 0x10);
+        assert_eq!(spec.filters6[0].set_mask, 0xff);
+        assert_eq!(spec.filters6[0].match_mark, 1);
+        assert_eq!(spec.filters6[0].match_mask, 0xf);
+    }
+
+    #[test]
+    fn filter_mark_requires_set() {
+        let err = parse_toml(
+            "eth0",
+            r#"
+[[filter]]
+action = "mark"
+dir = "egress"
+from = "10.1.0.0/24"
+"#,
+        )
+        .unwrap_err();
+        assert!(err.to_string().contains("set_mark"), "{err:#}");
+        let err = parse_toml(
+            "eth0",
+            r#"
+[[filter]]
+action = "deny"
+dir = "egress"
+set_mark = 1
+"#,
+        )
+        .unwrap_err();
+        assert!(err.to_string().contains("set_mark"), "{err:#}");
     }
 
     #[test]

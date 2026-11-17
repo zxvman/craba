@@ -50,7 +50,7 @@ impl Watch {
         })
     }
 
-    pub fn wait(&mut self, timeout: Duration) -> Result<()> {
+    pub fn wait(&mut self, timeout: Duration) -> Result<bool> {
         let mut fds = Vec::with_capacity(2);
         if let Some(fd) = &self.netlink {
             fds.push(poll_fd(fd));
@@ -60,16 +60,19 @@ impl Watch {
         }
         if fds.is_empty() {
             std::thread::sleep(timeout);
-            return Ok(());
+            return Ok(true);
         }
         let ms = i32::try_from(timeout.as_millis()).unwrap_or(i32::MAX);
         let rc = unsafe { libc::poll(fds.as_mut_ptr(), fds.len() as libc::nfds_t, ms) };
         if rc < 0 {
             let err = io::Error::last_os_error();
             if err.kind() == io::ErrorKind::Interrupted {
-                return Ok(());
+                return Ok(false);
             }
             return Err(err).context("poll");
+        }
+        if rc == 0 {
+            return Ok(false);
         }
         if let Some(fd) = &self.netlink {
             drain_netlink(fd.as_raw_fd());
@@ -81,7 +84,7 @@ impl Watch {
                 }
             }
         }
-        Ok(())
+        Ok(true)
     }
 }
 

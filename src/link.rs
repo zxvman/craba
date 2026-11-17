@@ -12,8 +12,10 @@ pub struct LinkAddr {
     pub l3_off: u32,
     pub addr: Option<Ipv4Addr>,
     pub addr6: Option<Ipv6Addr>,
+    pub v4_addrs: Vec<Ipv4Addr>,
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Presence {
     Missing,
     Present(LinkAddr),
@@ -37,26 +39,33 @@ pub fn inspect(name: &str) -> Result<Presence> {
     let type_path = format!("/sys/class/net/{name}/type");
     let type_text = fs::read_to_string(&type_path).with_context(|| format!("read {type_path}"))?;
     let l3_off = if type_text.trim() == "1" { 14 } else { 0 };
+    let v4_addrs = ipv4_addrs(Some(dev));
     Ok(Presence::Present(LinkAddr {
         ifindex: ifindex as u32,
         l3_off,
-        addr: first_ipv4(Some(dev)),
+        addr: v4_addrs.first().copied(),
         addr6: first_ipv6(Some(dev)),
+        v4_addrs,
     }))
 }
 
-fn first_ipv4(dev: Option<&Value>) -> Option<Ipv4Addr> {
-    let infos = dev?.get("addr_info")?.as_array()?;
+fn ipv4_addrs(dev: Option<&Value>) -> Vec<Ipv4Addr> {
+    let Some(infos) = dev.and_then(|d| d.get("addr_info")).and_then(|v| v.as_array()) else {
+        return Vec::new();
+    };
+    let mut out = Vec::new();
     for info in infos {
         if info.get("family").and_then(|v| v.as_str()) != Some("inet") {
             continue;
         }
-        let local = info.get("local").and_then(|v| v.as_str())?;
+        let Some(local) = info.get("local").and_then(|v| v.as_str()) else {
+            continue;
+        };
         if let Ok(ip) = local.parse() {
-            return Some(ip);
+            out.push(ip);
         }
     }
-    None
+    out
 }
 
 fn first_ipv6(dev: Option<&Value>) -> Option<Ipv6Addr> {
