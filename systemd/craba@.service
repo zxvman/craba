@@ -4,7 +4,7 @@ After=network.target
 
 [Service]
 Type=simple
-ExecStart=/usr/bin/craba run /etc/craba/%i
+ExecStart=/usr/local/bin/craba -c /usr/local/etc/craba/%i.toml
 NetworkNamespacePath=/run/netns/%i
 Restart=on-failure
 RestartSec=2

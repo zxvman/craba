@@ -10,12 +10,14 @@
 
 ```bash
 cargo build --release
-sudo install -m 755 target/release/craba /usr/bin/craba
+sudo install -m 755 target/release/craba /usr/local/bin/craba
+sudo mkdir -p /usr/local/etc/craba
+sudo install -m 644 config.example.toml /usr/local/etc/craba/config.toml
 sudo install -m 644 systemd/craba.service /etc/systemd/system/craba.service
 sudo systemctl enable --now craba
 ```
 
-目录里放 `/etc/craba/config.toml`：
+配置文件优先 `/usr/local/etc/craba/config.toml`，没有再读 `/etc/craba/config.toml`：
 
 ```toml
 [[iface]]

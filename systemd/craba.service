@@ -5,7 +5,8 @@ Wants=network-pre.target
 
 [Service]
 Type=simple
-ExecStart=/usr/bin/craba
+# /usr/local/etc/craba/config.toml then /etc/craba/config.toml
+ExecStart=/usr/local/bin/craba
 Restart=on-failure
 RestartSec=1
 

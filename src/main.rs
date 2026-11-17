@@ -22,7 +22,7 @@ use std::time::Duration;
 
 use anyhow::{bail, Context, Result};
 
-use crate::config::{load_dir, migrate_dir, AddrMode, FromRule, IfaceSpec, L3Mode, OwnedRoute};
+use crate::config::{load_path, migrate_dir, AddrMode, FromRule, IfaceSpec, L3Mode, OwnedRoute};
 use crate::control::{IfaceSnap, Overlay, Snapshot};
 use crate::dataplane::Attached;
 use crate::link::{inspect, Presence};
@@ -63,12 +63,13 @@ fn run() -> Result<()> {
         }
         return Ok(());
     }
-    let Cmd::Run(dir) = cmd else {
+    let Cmd::Run(path) = cmd else {
         print_usage();
         return Ok(());
     };
-    fs::create_dir_all(&dir).with_context(|| format!("create {}", dir.display()))?;
-    let _lock = take_lock(&dir)?;
+    prepare_source(&path)?;
+    let watch_dir = config::source_dir(&path);
+    let _lock = take_lock(&path)?;
 
     let stop = Arc::new(AtomicBool::new(false));
     signal_hook::flag::register(signal_hook::consts::SIGTERM, Arc::clone(&stop))?;
@@ -77,20 +78,30 @@ fn run() -> Result<()> {
     sweep_startup().context("sweep leftover craba routes")?;
     let overlay = Arc::new(Mutex::new(Overlay::default()));
     let snap = Arc::new(Mutex::new(Snapshot::default()));
-    let sock = control::sock_path(&dir);
+    let sock = control::sock_path(&path);
     if let Err(err) = control::spawn(sock.clone(), Arc::clone(&overlay), Arc::clone(&snap)) {
         eprintln!("craba: control socket off: {err:#}");
     } else {
         log(format!("control {}", sock.display()));
     }
-    let mut wake = match watch::Watch::open(&dir) {
+    let mut wake = match watch::Watch::open(&watch_dir) {
         Ok(watch) => Some(watch),
         Err(err) => {
             eprintln!("craba: watch off: {err:#}");
             None
         }
     };
-    log(format!("watching {}", dir.display()));
+    log(format!("watching {}", path.display()));
+    if path == Path::new(config::DEFAULT_CONFIG) && Path::new(config::SYSTEM_CONFIG).is_file() {
+        eprintln!(
+            "craba: using {}, ignoring {}",
+            config::DEFAULT_CONFIG,
+            config::SYSTEM_CONFIG
+        );
+    }
+    if config::is_config_file(&path) && !path.is_file() {
+        eprintln!("craba: waiting for {}", path.display());
+    }
     log("ready");
 
     let mut live: HashMap<String, Live> = HashMap::new();
@@ -99,7 +110,7 @@ fn run() -> Result<()> {
         ..Default::default()
     };
     while !stop.load(Ordering::Relaxed) {
-        if let Err(err) = reconcile(&dir, &mut live, &overlay, &snap, &mut cache) {
+        if let Err(err) = reconcile(&path, &mut live, &overlay, &snap, &mut cache) {
             eprintln!("craba: {err:#}");
             let _ = io::stderr().flush();
         }
@@ -133,6 +144,7 @@ fn run() -> Result<()> {
     Ok(())
 }
 
+#[derive(Debug)]
 enum Cmd {
     Run(PathBuf),
     Migrate(PathBuf),
@@ -140,19 +152,44 @@ enum Cmd {
 }
 
 fn take_cmd() -> Result<Cmd> {
-    let mut args = env::args().skip(1);
-    let Some(cmd) = args.next() else {
-        return Ok(Cmd::Run(PathBuf::from(config::DEFAULT_DIR)));
+    parse_cmd(env::args().skip(1))
+}
+
+fn parse_cmd<I, S>(args: I) -> Result<Cmd>
+where
+    I: IntoIterator<Item = S>,
+    S: AsRef<str>,
+{
+    let mut args = args.into_iter();
+    let Some(first) = args.next() else {
+        return Ok(Cmd::Run(config::resolve_default()));
     };
-    match cmd.as_str() {
-        "run" => {
-            let Some(dir) = args.next() else {
+    let first = first.as_ref();
+    if let Some(file) = first.strip_prefix("--config=") {
+        if args.next().is_some() {
+            return Ok(Cmd::Help);
+        }
+        return Ok(Cmd::Run(PathBuf::from(file)));
+    }
+    match first {
+        "-h" | "--help" | "help" => Ok(Cmd::Help),
+        "-c" | "--config" => {
+            let Some(file) = args.next() else {
                 return Ok(Cmd::Help);
             };
             if args.next().is_some() {
                 return Ok(Cmd::Help);
             }
-            Ok(Cmd::Run(PathBuf::from(dir)))
+            Ok(Cmd::Run(PathBuf::from(file.as_ref())))
+        }
+        "run" => {
+            let Some(path) = args.next() else {
+                return Ok(Cmd::Help);
+            };
+            if args.next().is_some() {
+                return Ok(Cmd::Help);
+            }
+            Ok(Cmd::Run(PathBuf::from(path.as_ref())))
         }
         "migrate" => {
             let Some(dir) = args.next() else {
@@ -161,36 +198,62 @@ fn take_cmd() -> Result<Cmd> {
             if args.next().is_some() {
                 return Ok(Cmd::Help);
             }
-            Ok(Cmd::Migrate(PathBuf::from(dir)))
+            Ok(Cmd::Migrate(PathBuf::from(dir.as_ref())))
         }
-        _ => Ok(Cmd::Help),
+        s if s.starts_with('-') => Ok(Cmd::Help),
+        s => {
+            if args.next().is_some() {
+                return Ok(Cmd::Help);
+            }
+            Ok(Cmd::Run(PathBuf::from(s)))
+        }
     }
 }
 
 fn print_usage() {
     eprintln!(
         "\
-craba 常驻监视接管目录里的网卡，只做包的搬运。
+craba 常驻读配置文件，只做包的搬运。
 
 用法:
   craba
-  craba run <接管目录>
+  craba -c <配置文件>
+  craba --config <配置文件>
+  craba run <配置文件或接管目录>
   craba migrate <接管目录>
 
-不带参数时监视 {dir}，交给 systemd 拉起。
-`craba run` 用在测试，或另一个网络命名空间里的那一份。
+不带参数时先读 {config}，没有这份再读 {system}。推荐用前者，不改系统目录。
+`-c` / `--config` 指定一份 TOML。`craba run` 用在测试：路径是文件就按 config.toml 读，是目录则读目录里的 `config.toml` 或 `<网卡>.toml`。
 `craba migrate` 把旧的行式文件转成 `<网卡>.toml`，原文改名为 `<网卡>.bak`。
 
-默认读 `{dir}/config.toml`，用 `[[iface]] name = \"...\"` 声明要接管的出口，每块网卡自己的 `[iface.nat]` / `[[iface.map]]`。没有 config.toml 时退回 `<网卡>.toml`（文件名即网卡名）。NAT 和端口转发只发生在声明了的出口上。
-控制面 unix socket：`/run/craba.sock`（或目录里的 `craba.sock`），权限 0600，仅 root。
+配置用 `[[iface]] name = \"...\"` 声明要接管的出口，每块网卡自己的 `[iface.nat]` / `[[iface.map]]`。NAT 和端口转发只发生在声明了的出口上。
+控制面 unix socket：`/run/craba.sock`（或配置文件同目录的 `craba.sock`），权限 0600，仅 root。
   STATUS
   LIST
   MAP ADD <iface> tcp|udp <ext> <ip> <port>
   MAP DEL <iface> tcp|udp <ext>
 
 策略路由使用优先级 20000-20999，路由协议号 200。",
-        dir = config::DEFAULT_DIR,
+        config = config::DEFAULT_CONFIG,
+        system = config::SYSTEM_CONFIG,
     );
+}
+
+fn prepare_source(path: &Path) -> Result<()> {
+    if path.exists() {
+        return Ok(());
+    }
+    if config::is_config_file(path) {
+        if let Some(parent) = path.parent() {
+            if !parent.as_os_str().is_empty() {
+                fs::create_dir_all(parent)
+                    .with_context(|| format!("create {}", parent.display()))?;
+            }
+        }
+        return Ok(());
+    }
+    fs::create_dir_all(path).with_context(|| format!("create {}", path.display()))?;
+    Ok(())
 }
 
 fn flock_exclusive(path: &Path) -> Result<File> {
@@ -222,10 +285,10 @@ fn take_lock(dir: &Path) -> Result<Vec<File>> {
         }
         Err(err) => eprintln!("craba: netns lock off: {err}"),
     }
-    let path = if dir == Path::new(config::DEFAULT_DIR) {
+    let path = if config::is_default_source(dir) {
         PathBuf::from("/run/craba.lock")
     } else {
-        dir.join(".craba.lock")
+        config::source_dir(dir).join(".craba.lock")
     };
     held.push(flock_exclusive(&path)?);
     Ok(held)
@@ -259,7 +322,7 @@ fn reconcile(
     snap: &Mutex<Snapshot>,
     cache: &mut ReconcileCache,
 ) -> Result<()> {
-    let specs = load_dir(dir)?;
+    let specs = load_path(dir)?;
     let extra_all = overlay.lock().unwrap().clone();
     let mut ready: HashMap<String, (IfaceSpec, link::LinkAddr)> = HashMap::new();
     let mut rule_inputs: Vec<(String, FromRule)> = Vec::new();
@@ -594,4 +657,47 @@ fn now_ns() -> u64 {
 fn log(line: impl AsRef<str>) {
     eprintln!("craba: {}", line.as_ref());
     let _ = io::stderr().flush();
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn run_path(cmd: Cmd) -> PathBuf {
+        match cmd {
+            Cmd::Run(path) => path,
+            other => panic!("expected Run, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn parse_cmd_default_is_config_file() {
+        let path = run_path(parse_cmd(Vec::<&str>::new()).unwrap());
+        assert_eq!(path, config::resolve_default());
+    }
+
+    #[test]
+    fn parse_cmd_dash_c() {
+        let path = run_path(parse_cmd(["-c", "/tmp/a.toml"]).unwrap());
+        assert_eq!(path, PathBuf::from("/tmp/a.toml"));
+        let path = run_path(parse_cmd(["--config", "/tmp/b.toml"]).unwrap());
+        assert_eq!(path, PathBuf::from("/tmp/b.toml"));
+        let path = run_path(parse_cmd(["--config=/tmp/c.toml"]).unwrap());
+        assert_eq!(path, PathBuf::from("/tmp/c.toml"));
+        let path = run_path(parse_cmd(["/tmp/d.toml"]).unwrap());
+        assert_eq!(path, PathBuf::from("/tmp/d.toml"));
+    }
+
+    #[test]
+    fn parse_cmd_run_and_migrate() {
+        let path = run_path(parse_cmd(["run", "/tmp/ns"]).unwrap());
+        assert_eq!(path, PathBuf::from("/tmp/ns"));
+        match parse_cmd(["migrate", "/tmp/old"]).unwrap() {
+            Cmd::Migrate(dir) => assert_eq!(dir, PathBuf::from("/tmp/old")),
+            other => panic!("expected Migrate, got {other:?}"),
+        }
+        assert!(matches!(parse_cmd(["-h"]).unwrap(), Cmd::Help));
+        assert!(matches!(parse_cmd(["-c"]).unwrap(), Cmd::Help));
+        assert!(matches!(parse_cmd(["-c", "a", "b"]).unwrap(), Cmd::Help));
+    }
 }

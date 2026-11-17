@@ -1,5 +1,6 @@
-# /etc/craba/config.toml
-# 有这份文件时，目录里其它 *.toml 不再加载。
+# /usr/local/etc/craba/config.toml  （优先）
+# /etc/craba/config.toml            （前者不在时才读）
+# craba -c 读指定的这一份。目录里其它 *.toml 不会自动加载。
 # 网卡名写在 name 里，不要写成 [iface.enp2s0]（vlan.100 这种带点的名字会拆坏）。
 
 [[iface]]

@@ -63,11 +63,11 @@ pub fn spawn(sock: PathBuf, overlay: Arc<Mutex<Overlay>>, snap: Arc<Mutex<Snapsh
     Ok(())
 }
 
-pub fn sock_path(dir: &Path) -> PathBuf {
-    if dir == Path::new(crate::config::DEFAULT_DIR) {
+pub fn sock_path(path: &Path) -> PathBuf {
+    if crate::config::is_default_source(path) {
         PathBuf::from("/run/craba.sock")
     } else {
-        dir.join("craba.sock")
+        crate::config::source_dir(path).join("craba.sock")
     }
 }
 

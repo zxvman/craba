@@ -1,7 +1,7 @@
 use std::collections::HashSet;
 use std::fs;
 use std::net::{Ipv4Addr, Ipv6Addr};
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::sync::{Mutex, OnceLock};
 
 use anyhow::{bail, Context, Result};
@@ -9,8 +9,68 @@ use serde::Deserialize;
 
 pub const RULE_PREF_BASE: u32 = 20000;
 pub const RULE_PREF_END: u32 = 20999;
-pub const DEFAULT_DIR: &str = "/etc/craba";
+pub const DEFAULT_DIR: &str = "/usr/local/etc/craba";
+pub const DEFAULT_CONFIG: &str = "/usr/local/etc/craba/config.toml";
+pub const SYSTEM_DIR: &str = "/etc/craba";
+pub const SYSTEM_CONFIG: &str = "/etc/craba/config.toml";
 pub const BOOK_FILE: &str = "config.toml";
+
+pub fn is_default_source(path: &Path) -> bool {
+    path == Path::new(DEFAULT_CONFIG)
+        || path == Path::new(DEFAULT_DIR)
+        || path == Path::new(SYSTEM_CONFIG)
+        || path == Path::new(SYSTEM_DIR)
+}
+
+pub fn resolve_default() -> PathBuf {
+    resolve_default_with(Path::is_file, Path::is_dir)
+}
+
+pub fn resolve_default_with(
+    is_file: impl Fn(&Path) -> bool,
+    is_dir: impl Fn(&Path) -> bool,
+) -> PathBuf {
+    if is_file(Path::new(DEFAULT_CONFIG)) {
+        return PathBuf::from(DEFAULT_CONFIG);
+    }
+    if is_file(Path::new(SYSTEM_CONFIG)) {
+        return PathBuf::from(SYSTEM_CONFIG);
+    }
+    if is_dir(Path::new(SYSTEM_DIR)) {
+        return PathBuf::from(SYSTEM_DIR);
+    }
+    PathBuf::from(DEFAULT_CONFIG)
+}
+
+pub fn source_dir(path: &Path) -> PathBuf {
+    if path.is_dir() {
+        path.to_path_buf()
+    } else if let Some(parent) = path.parent() {
+        if parent.as_os_str().is_empty() {
+            PathBuf::from(".")
+        } else {
+            parent.to_path_buf()
+        }
+    } else {
+        PathBuf::from(".")
+    }
+}
+
+pub fn is_config_file(path: &Path) -> bool {
+    path.is_file()
+        || path.extension().and_then(|e| e.to_str()) == Some("toml")
+        || path.file_name().and_then(|n| n.to_str()) == Some(BOOK_FILE)
+}
+
+pub fn load_path(path: &Path) -> Result<Vec<IfaceSpec>> {
+    if path.is_file() {
+        return load_book(path);
+    }
+    if path.is_dir() {
+        return load_dir(path);
+    }
+    Ok(Vec::new())
+}
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct PortMap {
@@ -1684,6 +1744,56 @@ addr = "auto"
         assert_eq!(specs.len(), 1);
         assert_eq!(specs[0].name, "r-wan");
         assert_eq!(specs[0].maps[0].ext_port, 8080);
+    }
+
+    #[test]
+    fn load_path_reads_book_file() {
+        let dir = std::env::temp_dir().join(format!("craba-path-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        let file = dir.join("mine.toml");
+        fs::write(&file, BOOK).unwrap();
+        fs::write(dir.join("enp2s0.toml"), SAMPLE).unwrap();
+        let specs = load_path(&file).unwrap();
+        fs::remove_dir_all(&dir).unwrap();
+        assert_eq!(specs.len(), 2);
+        assert_eq!(specs[0].name, "enp2s0");
+        assert_eq!(specs[1].name, "wg0");
+    }
+
+    #[test]
+    fn load_path_missing_file_is_empty() {
+        let path = std::env::temp_dir().join(format!("craba-missing-{}.toml", std::process::id()));
+        let _ = fs::remove_file(&path);
+        let specs = load_path(&path).unwrap();
+        assert!(specs.is_empty());
+    }
+
+    #[test]
+    fn resolve_default_prefers_local_over_system() {
+        let path = resolve_default_with(
+            |p| p == Path::new(DEFAULT_CONFIG) || p == Path::new(SYSTEM_CONFIG),
+            |_| false,
+        );
+        assert_eq!(path, PathBuf::from(DEFAULT_CONFIG));
+    }
+
+    #[test]
+    fn resolve_default_falls_back_to_system_file() {
+        let path = resolve_default_with(|p| p == Path::new(SYSTEM_CONFIG), |_| false);
+        assert_eq!(path, PathBuf::from(SYSTEM_CONFIG));
+    }
+
+    #[test]
+    fn resolve_default_falls_back_to_system_dir() {
+        let path = resolve_default_with(|_| false, |p| p == Path::new(SYSTEM_DIR));
+        assert_eq!(path, PathBuf::from(SYSTEM_DIR));
+    }
+
+    #[test]
+    fn resolve_default_waits_for_local_when_nothing() {
+        let path = resolve_default_with(|_| false, |_| false);
+        assert_eq!(path, PathBuf::from(DEFAULT_CONFIG));
     }
 
     #[test]
