@@ -39,7 +39,11 @@ pub struct IfaceSnap {
     pub redirects: Vec<String>,
 }
 
-pub fn spawn(sock: PathBuf, overlay: Arc<Mutex<Overlay>>, snap: Arc<Mutex<Snapshot>>) -> Result<()> {
+pub fn spawn(
+    sock: PathBuf,
+    overlay: Arc<Mutex<Overlay>>,
+    snap: Arc<Mutex<Snapshot>>,
+) -> Result<()> {
     let _ = std::fs::remove_file(&sock);
     if let Some(dir) = sock.parent() {
         std::fs::create_dir_all(dir).ok();

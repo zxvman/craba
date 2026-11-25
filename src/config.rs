@@ -7,6 +7,7 @@ use std::sync::{Mutex, OnceLock};
 use anyhow::{bail, Context, Result};
 use serde::Deserialize;
 
+pub const DNAT_MAX: usize = 256;
 pub const RULE_PREF_BASE: u32 = 20000;
 pub const RULE_PREF_END: u32 = 20999;
 pub const DEFAULT_DIR: &str = "/usr/local/etc/craba";
@@ -619,13 +620,37 @@ fn compile_config(name: &str, cfg: IfaceConfig) -> Result<IfaceSpec> {
         filters6: Vec::new(),
         rules: Vec::new(),
         routes: Vec::new(),
-        tcp_sec: if cfg.nat.tcp_sec == 0 { 600 } else { cfg.nat.tcp_sec },
-        udp_sec: if cfg.nat.udp_sec == 0 { 300 } else { cfg.nat.udp_sec },
-        syn_sec: if cfg.nat.syn_sec == 0 { 6 } else { cfg.nat.syn_sec },
+        tcp_sec: if cfg.nat.tcp_sec == 0 {
+            600
+        } else {
+            cfg.nat.tcp_sec
+        },
+        udp_sec: if cfg.nat.udp_sec == 0 {
+            300
+        } else {
+            cfg.nat.udp_sec
+        },
+        syn_sec: if cfg.nat.syn_sec == 0 {
+            6
+        } else {
+            cfg.nat.syn_sec
+        },
     };
-    split_cidrs(&cfg.nat.masq_from, &mut spec.masq_from, &mut spec.masq_from6)?;
-    split_cidrs(&cfg.nat.nomask_from, &mut spec.nomask_from, &mut spec.nomask_from6)?;
-    split_cidrs(&cfg.nat.nomask_to, &mut spec.nomask_to, &mut spec.nomask_to6)?;
+    split_cidrs(
+        &cfg.nat.masq_from,
+        &mut spec.masq_from,
+        &mut spec.masq_from6,
+    )?;
+    split_cidrs(
+        &cfg.nat.nomask_from,
+        &mut spec.nomask_from,
+        &mut spec.nomask_from6,
+    )?;
+    split_cidrs(
+        &cfg.nat.nomask_to,
+        &mut spec.nomask_to,
+        &mut spec.nomask_to6,
+    )?;
     for filter in &cfg.filters {
         match compile_filter(filter)? {
             FilterCompiled::V4(rules) => {
@@ -715,6 +740,12 @@ fn compile_config(name: &str, cfg: IfaceConfig) -> Result<IfaceSpec> {
                 allow_from: allow_from.clone(),
             });
         }
+    }
+    if spec.maps.len() > DNAT_MAX {
+        bail!("more than {DNAT_MAX} port maps");
+    }
+    if spec.maps6.len() > DNAT_MAX {
+        bail!("more than {DNAT_MAX} ipv6 port maps");
     }
     for rule in cfg.rules {
         check_pref(rule.pref)?;
@@ -815,10 +846,7 @@ fn parse_u32_opt(v: &Option<IntOrStr>, field: &str) -> Result<Option<u32>> {
         }
         Some(IntOrStr::Str(s)) => {
             let s = s.trim();
-            let n = if let Some(rest) = s
-                .strip_prefix("0x")
-                .or_else(|| s.strip_prefix("0X"))
-            {
+            let n = if let Some(rest) = s.strip_prefix("0x").or_else(|| s.strip_prefix("0X")) {
                 u32::from_str_radix(rest, 16).with_context(|| format!("{field} hex"))?
             } else {
                 s.parse::<u32>().with_context(|| field.to_string())?
@@ -1035,7 +1063,10 @@ fn spec_to_toml(spec: &IfaceSpec) -> String {
         ));
     }
     for rule in &spec.rules {
-        out.push_str(&format!("\n[[rule]]\nfrom = \"{}\"\ntable = {}\n", rule.cidr, rule.table));
+        out.push_str(&format!(
+            "\n[[rule]]\nfrom = \"{}\"\ntable = {}\n",
+            rule.cidr, rule.table
+        ));
         if let Some(pref) = rule.pref {
             out.push_str(&format!("pref = {pref}\n"));
         }
@@ -1475,6 +1506,21 @@ allow_from = ["fd00:2::/64"]
         assert_eq!(spec.maps6.len(), 1);
         assert_eq!(spec.maps6[0].allow_from.len(), 1);
         assert_eq!(spec.maps6[0].allow_from[0].prefix, 64);
+    }
+
+    #[test]
+    fn map_rejects_more_than_256_ports() {
+        let err = parse_toml(
+            "eth0",
+            r#"
+[[map]]
+proto = "tcp"
+ext = "10000-10256"
+dst = "10.0.0.1:10000-10256"
+"#,
+        )
+        .unwrap_err();
+        assert!(err.to_string().contains("more than 256"), "{err:#}");
     }
 
     #[test]

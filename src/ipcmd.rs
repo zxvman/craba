@@ -17,7 +17,10 @@ fn ip_bin() -> &'static str {
 }
 
 pub fn ip(args: &[&str]) -> Result<()> {
-    let output = Command::new(ip_bin()).args(args).output().context("run ip")?;
+    let output = Command::new(ip_bin())
+        .args(args)
+        .output()
+        .context("run ip")?;
     if output.status.success() {
         return Ok(());
     }
@@ -26,7 +29,10 @@ pub fn ip(args: &[&str]) -> Result<()> {
 }
 
 pub fn ip_out(args: &[&str]) -> Result<String> {
-    let output = Command::new(ip_bin()).args(args).output().context("run ip")?;
+    let output = Command::new(ip_bin())
+        .args(args)
+        .output()
+        .context("run ip")?;
     if !output.status.success() {
         let err = String::from_utf8_lossy(&output.stderr);
         bail!("ip {} failed: {}", args.join(" "), err.trim());

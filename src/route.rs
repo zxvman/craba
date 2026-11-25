@@ -83,7 +83,10 @@ pub fn sync(rules: &[LiveRule], routes: &BTreeSet<LiveRoute>) -> Result<()> {
     for rule in &current_rules {
         if !rules.contains(rule) {
             ip(&["rule", "del", "pref", &rule.pref.to_string()])?;
-            log(format!("rule del pref={} from={} table={}", rule.pref, rule.cidr, rule.table));
+            log(format!(
+                "rule del pref={} from={} table={}",
+                rule.pref, rule.cidr, rule.table
+            ));
         }
     }
     for rule in rules {
@@ -91,30 +94,17 @@ pub fn sync(rules: &[LiveRule], routes: &BTreeSet<LiveRoute>) -> Result<()> {
             let pref = rule.pref.to_string();
             let table = rule.table.to_string();
             if let Err(err) = ip(&[
-                "rule",
-                "add",
-                "pref",
-                &pref,
-                "from",
-                &rule.cidr,
-                "lookup",
-                &table,
-                "proto",
-                "200",
+                "rule", "add", "pref", &pref, "from", &rule.cidr, "lookup", &table, "proto", "200",
             ]) {
                 eprintln!("craba: rule add with proto 200 failed ({err:#}), retrying");
                 ip(&[
-                    "rule",
-                    "add",
-                    "pref",
-                    &pref,
-                    "from",
-                    &rule.cidr,
-                    "lookup",
-                    &table,
+                    "rule", "add", "pref", &pref, "from", &rule.cidr, "lookup", &table,
                 ])?;
             }
-            log(format!("rule add pref={} from={} table={}", rule.pref, rule.cidr, rule.table));
+            log(format!(
+                "rule add pref={} from={} table={}",
+                rule.pref, rule.cidr, rule.table
+            ));
         }
     }
 
@@ -177,7 +167,10 @@ fn delete_route(route: &LiveRoute) -> Result<()> {
     }
     args.extend(["table", table.as_str(), "proto", "200"]);
     ip(&args)?;
-    log(format!("route del {} dev {} table {}", route.cidr, route.dev, route.table));
+    log(format!(
+        "route del {} dev {} table {}",
+        route.cidr, route.dev, route.table
+    ));
     Ok(())
 }
 
@@ -217,7 +210,11 @@ fn list_rules() -> Result<Vec<LiveRule>> {
         let Some(table) = json_u32(item.get("table")) else {
             continue;
         };
-        rules.push(LiveRule { pref: pref as u32, cidr, table });
+        rules.push(LiveRule {
+            pref: pref as u32,
+            cidr,
+            table,
+        });
     }
     Ok(rules)
 }
@@ -240,8 +237,16 @@ fn list_routes() -> Result<BTreeSet<LiveRoute>> {
             None | Some("default") => "0.0.0.0/0".to_string(),
             Some(dst) => dst.to_string(),
         };
-        let via = item.get("gateway").and_then(|v| v.as_str()).map(|s| s.to_string());
-        routes.insert(LiveRoute { cidr, via, dev: dev.to_string(), table });
+        let via = item
+            .get("gateway")
+            .and_then(|v| v.as_str())
+            .map(|s| s.to_string());
+        routes.insert(LiveRoute {
+            cidr,
+            via,
+            dev: dev.to_string(),
+            table,
+        });
     }
     Ok(routes)
 }

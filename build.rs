@@ -37,7 +37,10 @@ fn main() {
 }
 
 fn bpf_arch() -> &'static str {
-    match std::env::var("CARGO_CFG_TARGET_ARCH").unwrap_or_default().as_str() {
+    match std::env::var("CARGO_CFG_TARGET_ARCH")
+        .unwrap_or_default()
+        .as_str()
+    {
         "x86_64" | "x86" => "x86",
         "aarch64" => "arm64",
         "arm" => "arm",
@@ -61,10 +64,7 @@ fn uname_r() -> String {
 }
 
 fn gcc_multiarch() -> Option<String> {
-    let out = Command::new("gcc")
-        .arg("-print-multiarch")
-        .output()
-        .ok()?;
+    let out = Command::new("gcc").arg("-print-multiarch").output().ok()?;
     let text = String::from_utf8(out.stdout).ok()?;
     let text = text.trim();
     if text.is_empty() {

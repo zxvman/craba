@@ -50,7 +50,10 @@ pub fn inspect(name: &str) -> Result<Presence> {
 }
 
 fn ipv4_addrs(dev: Option<&Value>) -> Vec<Ipv4Addr> {
-    let Some(infos) = dev.and_then(|d| d.get("addr_info")).and_then(|v| v.as_array()) else {
+    let Some(infos) = dev
+        .and_then(|d| d.get("addr_info"))
+        .and_then(|v| v.as_array())
+    else {
         return Vec::new();
     };
     let mut out = Vec::new();

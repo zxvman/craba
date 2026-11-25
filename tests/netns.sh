@@ -538,6 +538,46 @@ assert "tcp 8080 -> 10.1.0.2:80" in out, out
 assert "redirect=r-lan" in out, out
 PY
 
+echo "map add overrides a file map"
+python3 - <<PY
+import socket
+s = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+s.connect("$DIR/craba.sock")
+s.sendall(b"MAP ADD r-wan tcp 8080 10.1.0.9 81\n")
+out = s.recv(256).decode()
+print(out)
+assert out.startswith("ok"), out
+PY
+sleep 0.8
+python3 - <<PY
+import socket
+s = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+s.connect("$DIR/craba.sock")
+s.sendall(b"STATUS\n")
+out = s.recv(4096).decode()
+print(out)
+assert "tcp 8080 -> 10.1.0.9:81" in out, out
+PY
+python3 - <<PY
+import socket
+s = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+s.connect("$DIR/craba.sock")
+s.sendall(b"MAP DEL r-wan tcp 8080\n")
+out = s.recv(256).decode()
+print(out)
+assert out.startswith("ok"), out
+PY
+sleep 0.8
+python3 - <<PY
+import socket
+s = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+s.connect("$DIR/craba.sock")
+s.sendall(b"STATUS\n")
+out = s.recv(4096).decode()
+print(out)
+assert "tcp 8080 -> 10.1.0.2:80" in out, out
+PY
+
 echo "ipv6 dest-opt still masquerades"
 cat > "$DIR/r-wan.toml.tmp" <<'EOF'
 [nat]

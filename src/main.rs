@@ -40,6 +40,7 @@ struct Live {
     redirects: HashMap<String, Attached>,
     stats: [u64; 8],
     last_gc: u64,
+    filter6: bool,
 }
 
 fn main() -> ExitCode {
@@ -275,16 +276,9 @@ fn flock_exclusive(path: &Path) -> Result<File> {
 
 fn take_lock(dir: &Path) -> Result<Vec<File>> {
     let mut held = Vec::new();
-    match fs::metadata("/proc/self/ns/net") {
-        Ok(meta) => {
-            let path = PathBuf::from(format!("/run/craba/ns-{}.lock", meta.ino()));
-            match flock_exclusive(&path) {
-                Ok(file) => held.push(file),
-                Err(err) => eprintln!("craba: netns lock off: {err:#}"),
-            }
-        }
-        Err(err) => eprintln!("craba: netns lock off: {err}"),
-    }
+    let meta = fs::metadata("/proc/self/ns/net").context("read netns")?;
+    let path = PathBuf::from(format!("/run/craba/ns-{}.lock", meta.ino()));
+    held.push(flock_exclusive(&path)?);
     let path = if config::is_default_source(dir) {
         PathBuf::from("/run/craba.lock")
     } else {
@@ -398,6 +392,7 @@ fn reconcile(
     }
 
     let enrolled: HashSet<String> = ready.keys().cloned().collect();
+    let any_filter6 = ready.values().any(|(spec, _)| !spec.filters6.is_empty());
     for (name, (spec, mut addr)) in ready {
         let v4 = addr.addr.unwrap_or(Ipv4Addr::UNSPECIFIED);
         addr.l3_off = match spec.l3 {
@@ -407,13 +402,31 @@ fn reconcile(
         };
         let extra = extra_all.maps.get(&name).cloned().unwrap_or_default();
         let extra6 = extra_all.maps6.get(&name).cloned().unwrap_or_default();
-        /* Load the v6 filter classifier on the first attached iface
-         * (and on any iface that already has v6 [[filter]]). A second
-         * BPF_PROG_LOAD of that program hangs the 7.0 verifier. */
-        let want_filter6 = !spec.filters6.is_empty() || live.is_empty();
-        let recreate = live
-            .get(&name)
-            .is_some_and(|item| item.l3_off != addr.l3_off);
+        /* The v6 filter classifier is a separate BPF program. Loading it
+         * twice in one process hangs the 6.12/7.0 verifier. One iface holds
+         * it: the one that has v6 [[filter]] rules, or otherwise the first
+         * iface so rules can be added later without a second load. */
+        let slot_taken = live.values().any(|item| item.filter6);
+        let holds = live.get(&name).is_some_and(|item| item.filter6);
+        let want_filter6 = if holds || slot_taken {
+            holds
+        } else if any_filter6 {
+            !spec.filters6.is_empty()
+        } else {
+            true
+        };
+        if !spec.filters6.is_empty() && !want_filter6 {
+            if live.remove(&name).is_some() {
+                log(format!("detached {name}"));
+            }
+            eprintln!(
+                "craba: skip {name}: ipv6 filter program is already loaded on another interface"
+            );
+            continue;
+        }
+        let recreate = live.get(&name).is_some_and(|item| {
+            item.l3_off != addr.l3_off || (!item.filter6 && !spec.filters6.is_empty())
+        });
         if recreate {
             live.remove(&name);
             log(format!("detached {name}"));
@@ -439,6 +452,7 @@ fn reconcile(
                             redirects: HashMap::new(),
                             stats: [0; 8],
                             last_gc: 0,
+                            filter6: want_filter6,
                         },
                     );
                     log(format!(
@@ -490,7 +504,8 @@ fn reconcile(
             log(format!(
                 "config {name} addr={v4} gen={} maps={}",
                 item.gen,
-                spec.maps.len() + extra.len() + spec.maps6.len() + extra6.len()
+                dataplane::merge_port_maps(&spec.maps, &extra).len()
+                    + dataplane::merge_port_maps6(&spec.maps6, &extra6).len()
             ));
         }
         {
@@ -501,16 +516,7 @@ fn reconcile(
             let addr6 = item.addr6;
             let gen = item.gen;
             if let Err(err) = sync_redirects(
-                item,
-                &spec,
-                v4,
-                addr6,
-                gen,
-                &extra,
-                &extra6,
-                &enrolled,
-                cache,
-                need,
+                item, &spec, v4, addr6, gen, &extra, &extra6, &enrolled, cache, need,
             ) {
                 eprintln!("craba: redirect {name}: {err:#}");
             }
@@ -545,10 +551,8 @@ fn reconcile(
     }
     let mut ifaces = Vec::new();
     for (name, item) in live.iter() {
-        let mut maps = item.spec.maps.clone();
-        maps.extend(item.extra.iter().cloned());
-        let mut maps6 = item.spec.maps6.clone();
-        maps6.extend(item.extra6.iter().cloned());
+        let maps = dataplane::merge_port_maps(&item.spec.maps, &item.extra);
+        let maps6 = dataplane::merge_port_maps6(&item.spec.maps6, &item.extra6);
         let mut redirects: Vec<String> = item.redirects.keys().cloned().collect();
         redirects.sort();
         ifaces.push(IfaceSnap {
@@ -631,9 +635,10 @@ fn sync_redirects(
         rspec.filters6.clear();
         /* v6 hairpin is not implemented; do not DNAT v6 on the redirect NIC. */
         rspec.maps6.clear();
-        item.redirects.get_mut(ifname).unwrap().configure(
-            &rspec, v4, addr6, l3, gen, extra, extra6, true, self_ip,
-        )?;
+        item.redirects
+            .get_mut(ifname)
+            .unwrap()
+            .configure(&rspec, v4, addr6, l3, gen, extra, extra6, true, self_ip)?;
         log(format!(
             "config {ifname} redirect-for {} maps={}",
             spec.name,
