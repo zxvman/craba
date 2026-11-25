@@ -82,6 +82,7 @@ struct craba_cfg {
 	__u32 syn_sec;
 	__u32 ext_ip6[4];
 	__u32 self_ip;
+	__u32 self_ip6[4];
 };
 
 struct ct_key {
@@ -2100,6 +2101,68 @@ static __always_inline int craba6(struct __sk_buff *skb, __u32 family, int egres
 	fwd.last_seen = bpf_ktime_get_ns();
 	if (tcp_syn_off(skb, l4, proto))
 		fwd.flags = CT_SYN;
+	/* Same shape as v4 hairpin and Cilium's forward+reverse NAT entry:
+	 * DNAT on ingress, SNAT to this NIC on egress, reverse restores the
+	 * WAN address the client connected to. Addresses stay in the ct
+	 * slots already on the stack. No LAN address means the reply would
+	 * not come back here, so leave the packet alone. */
+	if (cfg->flags & F_HAIRPIN) {
+		__u16 odport = dport;
+
+		if (!ip6_nonzero(cfg->self_ip6))
+			return TC_ACT_OK;
+		__builtin_memset(&rev, 0, sizeof(rev));
+		__builtin_memset(&back, 0, sizeof(back));
+		__builtin_memcpy(rev.src, dv->ip, 16);
+		__builtin_memcpy(rev.dst, cfg->self_ip6, 16);
+		rev.sport = dv->port;
+		rev.dport = sport;
+		rev.proto = proto;
+		back.do_dst = 1;
+		__builtin_memcpy(back.new_dst, src, 16);
+		back.new_sport = dv->port;
+		back.new_dport = sport;
+		back.gen = cfg->gen;
+		back.flags = fwd.flags;
+		back.last_seen = fwd.last_seen;
+		if (bpf_map_update_elem(&ct6_map, &key, &fwd, BPF_ANY) < 0)
+			return TC_ACT_OK;
+		if (bpf_map_update_elem(&ct6_map, &rev, &back, BPF_ANY) < 0)
+			return TC_ACT_OK;
+		if (apply6(skb, l3, l4, proto, &fwd) < 0) {
+			stat_inc(ST_ERR);
+			return TC_ACT_SHOT;
+		}
+
+		/* key was client -> wan:ext. Egress sees client -> server:int.
+		 * rev.dst still holds the LAN address; dst is the WAN address. */
+		__builtin_memcpy(key.dst, fwd.new_dst, 16);
+		key.dport = fwd.new_dport;
+		fwd.do_src = 1;
+		fwd.do_dst = 0;
+		__builtin_memcpy(fwd.new_src, rev.dst, 16);
+		__builtin_memset(&rev, 0, sizeof(rev));
+		__builtin_memset(&back, 0, sizeof(back));
+		__builtin_memcpy(rev.src, key.dst, 16);
+		__builtin_memcpy(rev.dst, key.src, 16);
+		rev.sport = key.dport;
+		rev.dport = key.sport;
+		rev.proto = proto;
+		back.do_src = 1;
+		__builtin_memcpy(back.new_src, dst, 16);
+		__builtin_memcpy(back.new_dst, key.src, 16);
+		back.new_sport = odport;
+		back.new_dport = key.sport;
+		back.gen = fwd.gen;
+		back.flags = fwd.flags;
+		back.last_seen = fwd.last_seen;
+		if (bpf_map_update_elem(&ct6_map, &key, &fwd, BPF_ANY) < 0)
+			return TC_ACT_OK;
+		if (bpf_map_update_elem(&ct6_map, &rev, &back, BPF_ANY) < 0)
+			return TC_ACT_OK;
+		stat_inc(ST_HAIRPIN);
+		return TC_ACT_OK;
+	}
 	__builtin_memcpy(rev.src, dv->ip, 16);
 	__builtin_memcpy(rev.dst, src, 16);
 	rev.sport = dv->port;

@@ -492,6 +492,7 @@ fn reconcile(
                 &extra6,
                 false,
                 v4,
+                addr.addr6,
             ) {
                 eprintln!("craba: config {name}: {err:#}");
                 continue;
@@ -611,9 +612,10 @@ fn sync_redirects(
             L3Mode::Raw => 0,
             L3Mode::Auto => info.l3_off,
         };
-        let Some(self_ip) = info.addr else {
+        if info.addr.is_none() && info.addr6.is_none() {
             continue;
-        };
+        }
+        let self_ip = info.addr.unwrap_or(Ipv4Addr::UNSPECIFIED);
         let fresh = !item.redirects.contains_key(ifname);
         if fresh {
             let attached = Attached::open(ifname, l3, false)?;
@@ -633,16 +635,35 @@ fn sync_redirects(
         rspec.policy_ingress_deny = false;
         rspec.filters.clear();
         rspec.filters6.clear();
-        /* v6 hairpin is not implemented; do not DNAT v6 on the redirect NIC. */
-        rspec.maps6.clear();
-        item.redirects
-            .get_mut(ifname)
-            .unwrap()
-            .configure(&rspec, v4, addr6, l3, gen, extra, extra6, true, self_ip)?;
+        /* Hairpin SNAT uses this NIC's own address. Without it the reply
+         * never returns here, so do not publish that family's maps. */
+        let pass_extra: &[config::PortMap] = if info.addr.is_some() { extra } else { &[] };
+        let pass_extra6: &[config::PortMap6] = if info.addr6.is_some() { extra6 } else { &[] };
+        if info.addr.is_none() {
+            rspec.maps.clear();
+        }
+        if info.addr6.is_none() {
+            rspec.maps6.clear();
+        }
+        let nmaps = rspec.maps.len() + pass_extra.len() + rspec.maps6.len() + pass_extra6.len();
+        item.redirects.get_mut(ifname).unwrap().configure(
+            &rspec,
+            v4,
+            addr6,
+            l3,
+            gen,
+            pass_extra,
+            pass_extra6,
+            true,
+            self_ip,
+            info.addr6,
+        )?;
         log(format!(
-            "config {ifname} redirect-for {} maps={}",
+            "config {ifname} redirect-for {} maps={nmaps} lan6={}",
             spec.name,
-            spec.maps.len() + extra.len()
+            info.addr6
+                .map(|ip| ip.to_string())
+                .unwrap_or_else(|| "none".into())
         ));
     }
     Ok(())

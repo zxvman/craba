@@ -70,6 +70,7 @@ struct Cfg {
     syn_sec: u32,
     ext_ip6: [u32; 4],
     self_ip: u32,
+    self_ip6: [u32; 4],
 }
 
 #[repr(C)]
@@ -338,6 +339,7 @@ impl Attached {
         extra_maps6: &[PortMap6],
         hairpin: bool,
         self_ip: Ipv4Addr,
+        self_ip6: Option<Ipv6Addr>,
     ) -> Result<()> {
         let mut flags = 0u32;
         if spec.masquerade && !addr.is_unspecified() {
@@ -377,6 +379,10 @@ impl Attached {
         if let Some(ip6) = addr6 {
             ext_ip6 = ip6_words(ip6);
         }
+        let mut lan_ip6 = [0u32; 4];
+        if let Some(ip6) = self_ip6 {
+            lan_ip6 = ip6_words(ip6);
+        }
         let maps = merge_port_maps(&spec.maps, extra_maps);
         let maps6 = merge_port_maps6(&spec.maps6, extra_maps6);
         if maps.len() > DNAT_MAX {
@@ -411,6 +417,7 @@ impl Attached {
             syn_sec: spec.syn_sec,
             ext_ip6,
             self_ip: raw_ip(self_ip),
+            self_ip6: lan_ip6,
         };
         let mut cfg_map =
             Array::<_, Cfg>::try_from(self.bpf.map_mut("cfg_map").context("cfg_map")?)?;

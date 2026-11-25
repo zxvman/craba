@@ -510,20 +510,56 @@ sleep 0.6
 ns kwan ping -6 -c 1 -W 2 -I fd00:2::2 fd00:2::9
 
 echo "hairpin via redirect_from"
+# fd00:2::9 is listed first by ip -j, so drop it and keep fd00:2::1 as the masquerade address.
+ns krt ip addr del fd00:2::9/64 dev r-wan 2>/dev/null || true
 cat > "$DIR/r-wan.toml.tmp" <<'EOF'
 [nat]
 masquerade = true
+masquerade6 = true
 redirect_from = ["r-lan"]
 
 [[map]]
 proto = "tcp"
 ext = "8080"
 dst = "10.1.0.2:80"
+
+[[map6]]
+proto = "tcp"
+ext = "18086"
+dst = "fd00:1::2"
+dport = "18086"
 EOF
 mv "$DIR/r-wan.toml.tmp" "$DIR/r-wan.toml"
 wait_log "attached r-lan redirect-for r-wan"
 wait_log "config r-lan redirect-for r-wan"
 ns klan python3 -c 'import urllib.request; print(urllib.request.urlopen("http://10.2.0.1:8080/", timeout=3).status)' | grep -q 200
+
+echo "ipv6 hairpin via redirect_from"
+ns klan python3 - <<'PY' &
+import socket
+s = socket.socket(socket.AF_INET6, socket.SOCK_STREAM)
+s.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+s.bind(("fd00:1::2", 18086))
+s.listen(4)
+s.settimeout(8)
+c, peer = s.accept()
+open("/tmp/craba-netns-v6hair", "w").write(peer[0])
+c.sendall(b"ok6")
+c.close()
+PY
+HPID=$!
+for _ in $(seq 1 30); do
+    if ns klan ss -ltn | grep -q '18086'; then
+        break
+    fi
+    sleep 0.1
+done
+got=$(ns klan python3 -c 'import socket;s=socket.socket(socket.AF_INET6,socket.SOCK_STREAM);s.settimeout(3);s.connect(("fd00:2::1",18086));s.sendall(b"x");print(s.recv(8).decode())')
+echo "v6hair $got"
+echo "$got" | grep -q ok6
+test "$(cat /tmp/craba-netns-v6hair)" = "fd00:1::1"
+rm -f /tmp/craba-netns-v6hair
+wait "$HPID" || true
 
 echo "status lists attached exit"
 python3 - <<PY
