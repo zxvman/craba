@@ -5,6 +5,8 @@
 
 [[iface]]
 name = "enp2s0"
+# steer_from = ["podman1"]
+# steer_via = "192.168.5.1"
 
 [[iface.map]]
 proto = "tcp"

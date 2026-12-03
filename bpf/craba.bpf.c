@@ -44,6 +44,8 @@
 #define F_NOMASK_TO6 512u
 #define F_HAIRPIN 1024u
 #define F_MASQ_IFACE 2048u
+#define STEER_L3 1u
+#define STEER_VIA4 2u
 
 #ifndef BPF_F_MARK_MANGLED_0
 #define BPF_F_MARK_MANGLED_0 (1U << 5)
@@ -280,6 +282,19 @@ struct {
 	__type(key, __u32);
 	__type(value, __u8);
 } masq_ifindex SEC(".maps");
+
+struct steer_cfg {
+	__u32 target;
+	__u32 flags;
+	__u32 via4;
+};
+
+struct {
+	__uint(type, BPF_MAP_TYPE_ARRAY);
+	__uint(max_entries, 1);
+	__type(key, __u32);
+	__type(value, struct steer_cfg);
+} steer_map SEC(".maps");
 
 struct {
 	__uint(type, BPF_MAP_TYPE_LPM_TRIE);
@@ -2337,6 +2352,93 @@ static __always_inline int dispatch_filter6(struct __sk_buff *skb, __u32 family,
 	return TC_ACT_UNSPEC;
 }
 
+static __always_inline int steer_mcast4(__u32 dst)
+{
+	__u32 d = bpf_ntohl(dst);
+
+	return d >= 0xe0000000;
+}
+
+static __always_inline int steer_local4(struct __sk_buff *skb, __u32 src, __u32 dst)
+{
+	struct bpf_fib_lookup fib;
+
+	__builtin_memset(&fib, 0, sizeof(fib));
+	fib.family = 2;
+	fib.ifindex = skb->ifindex;
+	fib.ipv4_src = src;
+	fib.ipv4_dst = dst;
+	fib.tot_len = (__u16)skb->len;
+	return bpf_fib_lookup(skb, &fib, sizeof(fib), 0) == BPF_FIB_LKUP_RET_NOT_FWDED;
+}
+
+static __always_inline int steer_local6(struct __sk_buff *skb, const __u32 src[4], const __u32 dst[4])
+{
+	struct bpf_fib_lookup fib;
+
+	__builtin_memset(&fib, 0, sizeof(fib));
+	fib.family = AF_INET6;
+	fib.ifindex = skb->ifindex;
+	__builtin_memcpy(fib.ipv6_src, src, 16);
+	__builtin_memcpy(fib.ipv6_dst, dst, 16);
+	return bpf_fib_lookup(skb, &fib, sizeof(fib), 0) == BPF_FIB_LKUP_RET_NOT_FWDED;
+}
+
+static __always_inline int steer_send(struct __sk_buff *skb, const struct steer_cfg *cfg, __u32 dst4,
+				      const __u32 dst6[4], int v6)
+{
+	struct bpf_redir_neigh nh;
+
+	if (cfg->target == 0 || cfg->target == skb->ifindex)
+		return TC_ACT_OK;
+	if (cfg->flags & STEER_L3)
+		return bpf_redirect(cfg->target, 0);
+	__builtin_memset(&nh, 0, sizeof(nh));
+	if (v6) {
+		nh.nh_family = AF_INET6;
+		__builtin_memcpy(nh.ipv6_nh, dst6, 16);
+		return bpf_redirect_neigh(cfg->target, &nh, sizeof(nh), 0);
+	}
+	nh.nh_family = 2;
+	nh.ipv4_nh = (cfg->flags & STEER_VIA4) ? cfg->via4 : dst4;
+	return bpf_redirect_neigh(cfg->target, &nh, sizeof(nh), 0);
+}
+
+static __always_inline int craba_steer(struct __sk_buff *skb, __u32 family)
+{
+	const struct steer_cfg *cfg;
+	__u32 key = 0, l3, src4 = 0, dst4 = 0, src6[4] = {0}, dst6[4] = {0};
+	__u8 ver = 0;
+
+	cfg = bpf_map_lookup_elem(&steer_map, &key);
+	if (!cfg || cfg->target == 0)
+		return TC_ACT_OK;
+	l3 = l3_offset(skb, family);
+	if (bpf_skb_load_bytes(skb, l3, &ver, 1) < 0)
+		return TC_ACT_OK;
+	if ((ver >> 4) == 4) {
+		if (bpf_skb_load_bytes(skb, l3 + 12, &src4, 4) < 0)
+			return TC_ACT_OK;
+		if (bpf_skb_load_bytes(skb, l3 + 16, &dst4, 4) < 0)
+			return TC_ACT_OK;
+		if (steer_mcast4(dst4) || steer_local4(skb, src4, dst4))
+			return TC_ACT_OK;
+		return steer_send(skb, cfg, dst4, dst6, 0);
+	}
+	if ((ver >> 4) == 6) {
+		if (bpf_skb_load_bytes(skb, l3 + 8, src6, 16) < 0)
+			return TC_ACT_OK;
+		if (bpf_skb_load_bytes(skb, l3 + 24, dst6, 16) < 0)
+			return TC_ACT_OK;
+		if ((bpf_ntohl(dst6[0]) >> 24) == 0xff)
+			return TC_ACT_OK;
+		if (steer_local6(skb, src6, dst6))
+			return TC_ACT_OK;
+		return steer_send(skb, cfg, 0, dst6, 1);
+	}
+	return TC_ACT_OK;
+}
+
 SEC("classifier/craba_egress")
 int craba_egress_eth(struct __sk_buff *skb)
 {
@@ -2407,6 +2509,18 @@ SEC("classifier/craba_filter6_ingress_l3")
 int craba_filter6_ingress_l3(struct __sk_buff *skb)
 {
 	return dispatch_filter6(skb, 0, 0);
+}
+
+SEC("classifier/craba_steer")
+int craba_steer_eth(struct __sk_buff *skb)
+{
+	return craba_steer(skb, 14);
+}
+
+SEC("classifier/craba_steer_l3")
+int craba_steer_l3(struct __sk_buff *skb)
+{
+	return craba_steer(skb, 0);
 }
 
 char LICENSE[] SEC("license") = "GPL";

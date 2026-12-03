@@ -173,6 +173,8 @@ pub struct IfaceSpec {
     pub nomask_to6: Vec<Cidr6>,
     pub masq_ifaces: Vec<String>,
     pub redirect_from: Vec<String>,
+    pub steer_from: Vec<String>,
+    pub steer_via: Option<Ipv4Addr>,
     pub maps: Vec<PortMap>,
     pub maps6: Vec<PortMap6>,
     pub policy_egress_deny: bool,
@@ -195,6 +197,10 @@ struct IfaceConfig {
     addr: AddrMode,
     #[serde(default)]
     l3: L3Mode,
+    #[serde(default)]
+    steer_from: Vec<String>,
+    #[serde(default)]
+    steer_via: Option<String>,
     #[serde(default)]
     nat: NatConfig,
     #[serde(default, rename = "map")]
@@ -221,6 +227,8 @@ impl Default for IfaceConfig {
             version: 1,
             addr: AddrMode::Auto,
             l3: L3Mode::Auto,
+            steer_from: Vec::new(),
+            steer_via: None,
             nat: NatConfig::default(),
             maps: Vec::new(),
             maps6: Vec::new(),
@@ -494,7 +502,7 @@ pub fn load_dir(dir: &Path) -> Result<Vec<IfaceSpec>> {
         warn_old_file(name, dir);
     }
     specs.sort_by(|a, b| a.name.cmp(&b.name));
-    Ok(specs)
+    Ok(dedup_steer_from(specs))
 }
 
 fn load_book(path: &Path) -> Result<Vec<IfaceSpec>> {
@@ -523,7 +531,22 @@ pub fn parse_book(text: &str) -> Result<Vec<IfaceSpec>> {
         }
     }
     specs.sort_by(|a, b| a.name.cmp(&b.name));
-    Ok(specs)
+    Ok(dedup_steer_from(specs))
+}
+
+fn dedup_steer_from(mut specs: Vec<IfaceSpec>) -> Vec<IfaceSpec> {
+    let mut seen = HashSet::new();
+    for spec in &mut specs {
+        spec.steer_from.retain(|name| {
+            if seen.insert(name.clone()) {
+                true
+            } else {
+                eprintln!("craba: skip steer_from {name}: already used");
+                false
+            }
+        });
+    }
+    specs
 }
 
 fn compile_book_iface(value: toml::Value, seen: &mut HashSet<String>) -> Result<IfaceSpec> {
@@ -618,6 +641,8 @@ fn compile_config(name: &str, cfg: IfaceConfig) -> Result<IfaceSpec> {
         nomask_to6: Vec::new(),
         masq_ifaces: Vec::new(),
         redirect_from: cfg.nat.redirect_from.clone(),
+        steer_from: Vec::new(),
+        steer_via: None,
         maps: Vec::new(),
         maps6: Vec::new(),
         policy_egress_deny: matches!(cfg.policy.egress, Action::Deny),
@@ -670,6 +695,23 @@ fn compile_config(name: &str, cfg: IfaceConfig) -> Result<IfaceSpec> {
     }
     if spec.masq_ifaces.len() > MASQ_IFACE_MAX {
         bail!("more than {MASQ_IFACE_MAX} nat.ifaces");
+    }
+    let mut seen_steer = HashSet::new();
+    for iface in &cfg.steer_from {
+        check_iface_name(iface)?;
+        if iface == name {
+            bail!("steer_from must not include the takeover NIC {name}");
+        }
+        if !seen_steer.insert(iface.clone()) {
+            continue;
+        }
+        spec.steer_from.push(iface.clone());
+    }
+    if spec.steer_from.len() > MASQ_IFACE_MAX {
+        bail!("more than {MASQ_IFACE_MAX} steer_from");
+    }
+    if let Some(via) = &cfg.steer_via {
+        spec.steer_via = Some(via.parse().context("steer_via")?);
     }
     for filter in &cfg.filters {
         match compile_filter(filter)? {
@@ -1155,6 +1197,8 @@ fn parse_legacy(name: &str, text: &str) -> Result<IfaceSpec> {
         nomask_to6: Vec::new(),
         masq_ifaces: Vec::new(),
         redirect_from: Vec::new(),
+        steer_from: Vec::new(),
+        steer_via: None,
         maps: Vec::new(),
         maps6: Vec::new(),
         policy_egress_deny: false,
@@ -1506,6 +1550,21 @@ ifaces = ["podman1", "podman1", "veth0"]
         );
         assert!(parse_toml("eth0", "[nat]\nifaces = [\"eth0\"]\n").is_err());
         assert!(parse_toml("eth0", "[nat]\nifaces = [\"bad/name\"]\n").is_err());
+    }
+
+    #[test]
+    fn parses_steer_from() {
+        let spec = parse_toml(
+            "wg0",
+            r#"
+steer_from = ["podman1", "podman1"]
+steer_via = "10.0.0.1"
+"#,
+        )
+        .unwrap();
+        assert_eq!(spec.steer_from, vec!["podman1".to_string()]);
+        assert_eq!(spec.steer_via.unwrap(), "10.0.0.1".parse::<Ipv4Addr>().unwrap());
+        assert!(parse_toml("wg0", "steer_from = [\"wg0\"]\n").is_err());
     }
 
     #[test]

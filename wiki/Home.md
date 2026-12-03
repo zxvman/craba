@@ -14,10 +14,11 @@
 | --- | --- |
 | [安装](安装.md) | 编译、systemd、前台调试 |
 | [配置](配置.md) | `config.toml`、字段表、迁移 |
+| [示例](示例.md) | NAT、redirect、过滤的完整配置 |
 | [伪装](伪装.md) | SNAT、masq_from / ifaces / nomask_*、IPv6 |
 | [端口映射](端口映射.md) | `[[map]]` / `[[map6]]`、hairpin、allow_from |
 | [过滤](过滤.md) | allow / deny / mark，fwmark |
-| [策略路由](策略路由.md) | `[[rule]]` / `[[route]]` |
+| [策略路由](策略路由.md) | `[[rule]]` / `[[route]]`、`steer_from` |
 | [双接口容器](双接口容器.md) | 桥 + macvlan 同时接入 |
 | [VPN 命名空间](VPN命名空间.md) | `craba@vpn` |
 | [控制面](控制面.md) | unix socket：STATUS / MAP |

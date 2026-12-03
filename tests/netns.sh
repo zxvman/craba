@@ -42,6 +42,7 @@ cleanup() {
     fi
     ip netns del klan 2>/dev/null
     ip netns del kwan 2>/dev/null
+    ip netns del kout 2>/dev/null
     ip netns del krt 2>/dev/null
     rm -rf "$WORKDIR"
 }
@@ -369,6 +370,38 @@ except Exception:
 PY
 )
 [[ "$src" == "10.1.0.2" ]]
+
+echo "steer_from sends lan traffic to a second wan"
+ip netns add kout
+ip link add r-out type veth peer name o-eth
+ip link set r-out netns krt
+ip link set o-eth netns kout
+ns krt ip addr add 10.9.0.1/24 dev r-out
+ns krt ip link set r-out up
+ns krt sysctl -qw net.ipv4.conf.r-out.rp_filter=0
+ns kout ip link set lo up
+ns kout ip addr add 10.9.0.2/24 dev o-eth
+ns kout ip link set o-eth up
+ns krt ip route add blackhole 10.9.0.2/32
+if ns klan ping -c 1 -W 1 10.9.0.2 >/dev/null 2>&1; then
+    echo "ping reached 10.9.0.2 before steer"
+    exit 1
+fi
+cat > "$DIR/r-out.toml.tmp" <<'EOF'
+steer_from = ["r-lan"]
+
+[nat]
+masquerade = true
+EOF
+mv "$DIR/r-out.toml.tmp" "$DIR/r-out.toml"
+wait_log "attached r-out addr=10.9.0.1"
+wait_log "attached r-lan steer-for r-out"
+wait_log "config r-lan steer-for r-out"
+ns klan ping -c 3 -W 2 10.9.0.2 >/dev/null
+rm -f "$DIR/r-out.toml"
+sleep 0.5
+ns krt ip route del blackhole 10.9.0.2/32 || true
+ip netns del kout 2>/dev/null || true
 
 echo "egress deny drops forwarded ping"
 cat > "$DIR/r-wan.toml.tmp" <<'EOF'

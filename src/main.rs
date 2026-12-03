@@ -24,7 +24,7 @@ use anyhow::{bail, Context, Result};
 
 use crate::config::{load_path, migrate_dir, AddrMode, FromRule, IfaceSpec, L3Mode, OwnedRoute};
 use crate::control::{IfaceSnap, Overlay, Snapshot};
-use crate::dataplane::Attached;
+use crate::dataplane::{Attached, Steered};
 use crate::link::{inspect, Presence};
 use crate::route::{assign_rules, desired_routes, sweep_startup, sync};
 
@@ -38,6 +38,7 @@ struct Live {
     extra6: Vec<config::PortMap6>,
     attached: Attached,
     redirects: HashMap<String, Attached>,
+    steers: HashMap<String, Steered>,
     stats: [u64; 8],
     last_gc: u64,
     filter6: bool,
@@ -466,6 +467,7 @@ fn reconcile(
                             extra6: Vec::new(),
                             attached,
                             redirects: HashMap::new(),
+                            steers: HashMap::new(),
                             stats: [0; 8],
                             last_gc: 0,
                             filter6: want_filter6,
@@ -542,6 +544,21 @@ fn reconcile(
             ) {
                 eprintln!("craba: redirect {name}: {err:#}");
             }
+            let refresh_steer = need || cache.inspect_due;
+            let l3_off = item.l3_off;
+            let via = spec.steer_via;
+            if let Err(err) = sync_steers(
+                item,
+                &spec,
+                &name,
+                l3_off,
+                via,
+                &enrolled,
+                cache,
+                refresh_steer,
+            ) {
+                eprintln!("craba: steer {name}: {err:#}");
+            }
         }
         let now = now_ns();
         if now.saturating_sub(item.last_gc) >= 30_000_000_000 {
@@ -577,6 +594,8 @@ fn reconcile(
         let maps6 = dataplane::merge_port_maps6(&item.spec.maps6, &item.extra6);
         let mut redirects: Vec<String> = item.redirects.keys().cloned().collect();
         redirects.sort();
+        let mut steers: Vec<String> = item.steers.keys().cloned().collect();
+        steers.sort();
         ifaces.push(IfaceSnap {
             name: name.clone(),
             addr: item.addr.to_string(),
@@ -587,6 +606,7 @@ fn reconcile(
             maps,
             maps6,
             redirects,
+            steers,
         });
     }
     ifaces.sort_by(|a, b| a.name.cmp(&b.name));
@@ -686,6 +706,65 @@ fn sync_redirects(
             info.addr6
                 .map(|ip| ip.to_string())
                 .unwrap_or_else(|| "none".into())
+        ));
+    }
+    Ok(())
+}
+
+fn sync_steers(
+    item: &mut Live,
+    spec: &IfaceSpec,
+    owner: &str,
+    owner_l3: u32,
+    via: Option<Ipv4Addr>,
+    enrolled: &HashSet<String>,
+    cache: &mut ReconcileCache,
+    refresh: bool,
+) -> Result<()> {
+    let want: HashSet<String> = spec
+        .steer_from
+        .iter()
+        .filter(|n| *n != owner)
+        .cloned()
+        .collect();
+    item.steers.retain(|n, _| {
+        let keep = want.contains(n) && !enrolled.contains(n);
+        if !keep {
+            log(format!("detached {n} steer-for {owner}"));
+        }
+        keep
+    });
+    let target = match cache.inspect(owner)? {
+        Presence::Present(info) if info.ifindex != 0 => info.ifindex,
+        _ => return Ok(()),
+    };
+    let target_l3 = owner_l3 == 0;
+    for ifname in &want {
+        if enrolled.contains(ifname) {
+            eprintln!("craba: skip steer {ifname}: has its own takeover file");
+            continue;
+        }
+        let info = match cache.inspect(ifname)? {
+            Presence::Present(info) => info,
+            Presence::Missing => continue,
+        };
+        let l3 = info.l3_off;
+        let fresh = !item.steers.contains_key(ifname);
+        if fresh {
+            let steered = Steered::open(ifname, l3)?;
+            log(format!("attached {ifname} steer-for {owner}"));
+            item.steers.insert(ifname.clone(), steered);
+        }
+        if !fresh && !refresh {
+            continue;
+        }
+        item.steers
+            .get_mut(ifname)
+            .unwrap()
+            .configure(target, target_l3, via)?;
+        log(format!(
+            "config {ifname} steer-for {owner} target={target} l3={}",
+            target_l3 as u8
         ));
     }
     Ok(())

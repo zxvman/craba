@@ -37,6 +37,7 @@ pub struct IfaceSnap {
     pub maps: Vec<PortMap>,
     pub maps6: Vec<PortMap6>,
     pub redirects: Vec<String>,
+    pub steers: Vec<String>,
 }
 
 pub fn spawn(
@@ -162,6 +163,9 @@ fn dispatch(line: &str, overlay: &Mutex<Overlay>, snap: &Mutex<Snapshot>) -> Str
                 ));
                 if !iface.redirects.is_empty() {
                     out.push_str(&format!(" redirect={}", iface.redirects.join(",")));
+                }
+                if !iface.steers.is_empty() {
+                    out.push_str(&format!(" steer={}", iface.steers.join(",")));
                 }
                 for m in &iface.maps {
                     out.push_str(&format!(

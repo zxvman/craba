@@ -199,7 +199,19 @@ struct Ct6Val {
     last_seen: u64,
 }
 
+const STEER_L3: u32 = 1;
+const STEER_VIA4: u32 = 2;
+
+#[repr(C)]
+#[derive(Clone, Copy)]
+struct SteerCfg {
+    target: u32,
+    flags: u32,
+    via4: u32,
+}
+
 unsafe impl Pod for Cfg {}
+unsafe impl Pod for SteerCfg {}
 unsafe impl Pod for DnatKey {}
 unsafe impl Pod for DnatVal {}
 unsafe impl Pod for Dnat6Val {}
@@ -944,6 +956,62 @@ fn cidr6_words(cidr: &Cidr6) -> ([u32; 4], [u32; 4]) {
         mask[full] = 0xff << (8 - (cidr.prefix % 8));
     }
     (net, ip6_words(Ipv6Addr::from(mask)))
+}
+
+pub struct Steered {
+    bpf: Ebpf,
+    _ingress: SchedClassifierLink,
+}
+
+impl Steered {
+    pub fn open(iface: &str, l3_off: u32) -> Result<Self> {
+        if let Err(err) = qdisc_add_clsact(iface) {
+            let text = err.to_string();
+            if !text.to_lowercase().contains("exist") {
+                eprintln!("craba: clsact {iface}: {err}");
+            }
+        }
+        let aligned = BPF_OBJ.to_vec();
+        let mut bpf = Ebpf::load(&aligned).map_err(|err| anyhow::anyhow!("{err:?}"))?;
+        let name = if l3_off == 0 {
+            "craba_steer_l3"
+        } else {
+            "craba_steer_eth"
+        };
+        let ingress = load_attach(&mut bpf, name, iface, TcAttachType::Ingress)?;
+        Ok(Self {
+            bpf,
+            _ingress: ingress,
+        })
+    }
+
+    pub fn configure(
+        &mut self,
+        target_ifindex: u32,
+        target_l3: bool,
+        via: Option<Ipv4Addr>,
+    ) -> Result<()> {
+        let mut flags = 0u32;
+        if target_l3 {
+            flags |= STEER_L3;
+        }
+        let via4 = via.map(raw_ip).unwrap_or(0);
+        if via.is_some() {
+            flags |= STEER_VIA4;
+        }
+        let mut map = Array::<_, SteerCfg>::try_from(self.bpf.map_mut("steer_map").context("steer_map")?)?;
+        map.set(
+            0,
+            SteerCfg {
+                target: target_ifindex,
+                flags,
+                via4,
+            },
+            0,
+        )
+        .context("steer_map")?;
+        Ok(())
+    }
 }
 
 fn load_attach(
