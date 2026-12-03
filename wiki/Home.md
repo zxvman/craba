@@ -1,6 +1,6 @@
 # craba
 
-<p align="center"><img src="../logo.png" width="180" alt="craba"></p>
+<p align="center"><img src="../logo.svg" width="180" alt="craba"></p>
 
 名字取自 crab（Rust 的螃蟹）和底座。它给 Podman、nerdctl 这类容器运行时当网络底座：运行时把桥、veth、tun 建出来，伪装、静态端口转发、过滤，以及文件里声明的策略路由，交给 craba。定位接近单机上的 mini Cilium / Calico。实现上受到 bpfilter、Calico、Cilium、honk、Landscape、XDP-Firewall 的启发，地址见 [README](../README.md#感谢)。
 

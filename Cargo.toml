@@ -3,6 +3,7 @@ name = "craba"
 version = "0.1.0"
 edition = "2021"
 description = "Take over an interface and carry its packets"
+repository = "https://github.com/zxvman/craba"
 
 [[bin]]
 name = "craba"
