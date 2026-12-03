@@ -1,6 +1,6 @@
 # craba
 
-<p align="center"><img src="logo.png" width="180" alt="craba"></p>
+<p align="center"><img src="logo.svg" width="180" alt="craba"></p>
 
 craba 是一个基于 Rust 与 TC eBPF 的单机网络数据面，参考并借鉴了 [Calico](https://github.com/projectcalico/calico) 与 [Cilium](https://github.com/cilium/cilium) 的设计与实现。它面向 NAS、家庭服务器等单机运行多类容器与虚拟化服务的场景，用一份配置在出口上做伪装、静态端口发布、过滤和策略路由，对应 Calico / Cilium 在单机节点上的这一层数据面。
 
