@@ -43,6 +43,8 @@ craba 不创建网卡、不分配地址，也不运行 DHCP 或 VPN。容器桥�
 
 ```bash
 cargo build --release
+# 跨发行版静态包（需 rustup target 与 musl-tools）：
+# cargo build --release --target x86_64-unknown-linux-musl
 sudo install -m 755 target/release/craba /usr/local/bin/craba
 sudo mkdir -p /usr/local/etc/craba
 sudo install -m 644 config.example.toml /usr/local/etc/craba/config.toml
