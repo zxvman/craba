@@ -41,6 +41,7 @@ struct Live {
     stats: [u64; 8],
     last_gc: u64,
     filter6: bool,
+    masq_ifindex: Vec<u32>,
 }
 
 fn main() -> ExitCode {
@@ -309,6 +310,21 @@ impl ReconcileCache {
     }
 }
 
+fn resolve_masq_ifaces(names: &[String], cache: &mut ReconcileCache) -> Vec<u32> {
+    let mut out = Vec::new();
+    for name in names {
+        match cache.inspect(name) {
+            Ok(Presence::Present(info)) => {
+                if info.ifindex != 0 && !out.contains(&info.ifindex) {
+                    out.push(info.ifindex);
+                }
+            }
+            Ok(Presence::Missing) | Err(_) => {}
+        }
+    }
+    out
+}
+
 fn reconcile(
     dir: &PathBuf,
     live: &mut HashMap<String, Live>,
@@ -453,6 +469,7 @@ fn reconcile(
                             stats: [0; 8],
                             last_gc: 0,
                             filter6: want_filter6,
+                            masq_ifindex: Vec::new(),
                         },
                     );
                     log(format!(
@@ -469,12 +486,14 @@ fn reconcile(
             }
         }
         let item = live.get_mut(&name).context("live iface")?;
+        let masq_ifindex = resolve_masq_ifaces(&spec.masq_ifaces, cache);
         let addr_changed = item.addr != v4 || item.addr6 != addr.addr6 || item.gen == 0;
         let need = addr_changed
             || item.spec != spec
             || item.extra != extra
             || item.extra6 != extra6
-            || item.l3_off != addr.l3_off;
+            || item.l3_off != addr.l3_off
+            || item.masq_ifindex != masq_ifindex;
         if addr_changed {
             item.gen = item.gen.wrapping_add(1).max(1);
         }
@@ -493,6 +512,7 @@ fn reconcile(
                 false,
                 v4,
                 addr.addr6,
+                &masq_ifindex,
             ) {
                 eprintln!("craba: config {name}: {err:#}");
                 continue;
@@ -502,6 +522,7 @@ fn reconcile(
             item.spec = spec.clone();
             item.extra = extra.clone();
             item.extra6 = extra6.clone();
+            item.masq_ifindex = masq_ifindex;
             log(format!(
                 "config {name} addr={v4} gen={} maps={}",
                 item.gen,
@@ -657,6 +678,7 @@ fn sync_redirects(
             true,
             self_ip,
             info.addr6,
+            &[],
         )?;
         log(format!(
             "config {ifname} redirect-for {} maps={nmaps} lan6={}",

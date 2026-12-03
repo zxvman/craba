@@ -8,6 +8,7 @@ use anyhow::{bail, Context, Result};
 use serde::Deserialize;
 
 pub const DNAT_MAX: usize = 256;
+pub const MASQ_IFACE_MAX: usize = 64;
 pub const RULE_PREF_BASE: u32 = 20000;
 pub const RULE_PREF_END: u32 = 20999;
 pub const DEFAULT_DIR: &str = "/usr/local/etc/craba";
@@ -170,6 +171,7 @@ pub struct IfaceSpec {
     pub masq_from6: Vec<Cidr6>,
     pub nomask_from6: Vec<Cidr6>,
     pub nomask_to6: Vec<Cidr6>,
+    pub masq_ifaces: Vec<String>,
     pub redirect_from: Vec<String>,
     pub maps: Vec<PortMap>,
     pub maps6: Vec<PortMap6>,
@@ -272,6 +274,8 @@ struct NatConfig {
     masq_from: Vec<String>,
     nomask_from: Vec<String>,
     nomask_to: Vec<String>,
+    #[serde(default)]
+    ifaces: Vec<String>,
     #[serde(default = "default_tcp_sec")]
     tcp_sec: u32,
     #[serde(default = "default_udp_sec")]
@@ -300,6 +304,7 @@ impl Default for NatConfig {
             masq_from: Vec::new(),
             nomask_from: Vec::new(),
             nomask_to: Vec::new(),
+            ifaces: Vec::new(),
             tcp_sec: 600,
             udp_sec: 300,
             syn_sec: 6,
@@ -611,6 +616,7 @@ fn compile_config(name: &str, cfg: IfaceConfig) -> Result<IfaceSpec> {
         masq_from6: Vec::new(),
         nomask_from6: Vec::new(),
         nomask_to6: Vec::new(),
+        masq_ifaces: Vec::new(),
         redirect_from: cfg.nat.redirect_from.clone(),
         maps: Vec::new(),
         maps6: Vec::new(),
@@ -651,6 +657,20 @@ fn compile_config(name: &str, cfg: IfaceConfig) -> Result<IfaceSpec> {
         &mut spec.nomask_to,
         &mut spec.nomask_to6,
     )?;
+    let mut seen_masq_ifaces = HashSet::new();
+    for iface in &cfg.nat.ifaces {
+        check_iface_name(iface)?;
+        if iface == name {
+            bail!("nat.ifaces must not include the takeover NIC {name}");
+        }
+        if !seen_masq_ifaces.insert(iface.clone()) {
+            continue;
+        }
+        spec.masq_ifaces.push(iface.clone());
+    }
+    if spec.masq_ifaces.len() > MASQ_IFACE_MAX {
+        bail!("more than {MASQ_IFACE_MAX} nat.ifaces");
+    }
     for filter in &cfg.filters {
         match compile_filter(filter)? {
             FilterCompiled::V4(rules) => {
@@ -1133,6 +1153,7 @@ fn parse_legacy(name: &str, text: &str) -> Result<IfaceSpec> {
         masq_from6: Vec::new(),
         nomask_from6: Vec::new(),
         nomask_to6: Vec::new(),
+        masq_ifaces: Vec::new(),
         redirect_from: Vec::new(),
         maps: Vec::new(),
         maps6: Vec::new(),
@@ -1466,6 +1487,25 @@ dport = ["80", "443"]
         assert!(spec.policy_egress_deny);
         assert_eq!(spec.filters.len(), 2);
         assert_eq!(spec.filters[1].dport0, 443);
+        assert!(spec.masq_ifaces.is_empty());
+    }
+
+    #[test]
+    fn parses_nat_ifaces_and_skips_duplicates() {
+        let spec = parse_toml(
+            "eth0",
+            r#"
+[nat]
+ifaces = ["podman1", "podman1", "veth0"]
+"#,
+        )
+        .unwrap();
+        assert_eq!(
+            spec.masq_ifaces,
+            vec!["podman1".to_string(), "veth0".to_string()]
+        );
+        assert!(parse_toml("eth0", "[nat]\nifaces = [\"eth0\"]\n").is_err());
+        assert!(parse_toml("eth0", "[nat]\nifaces = [\"bad/name\"]\n").is_err());
     }
 
     #[test]

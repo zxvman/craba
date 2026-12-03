@@ -43,6 +43,7 @@
 #define F_NOMASK_FROM6 256u
 #define F_NOMASK_TO6 512u
 #define F_HAIRPIN 1024u
+#define F_MASQ_IFACE 2048u
 
 #ifndef BPF_F_MARK_MANGLED_0
 #define BPF_F_MARK_MANGLED_0 (1U << 5)
@@ -274,6 +275,13 @@ struct {
 } dnat6_map SEC(".maps");
 
 struct {
+	__uint(type, BPF_MAP_TYPE_HASH);
+	__uint(max_entries, 64);
+	__type(key, __u32);
+	__type(value, __u8);
+} masq_ifindex SEC(".maps");
+
+struct {
 	__uint(type, BPF_MAP_TYPE_LPM_TRIE);
 	__uint(max_entries, 64);
 	__uint(map_flags, BPF_F_NO_PREALLOC);
@@ -421,9 +429,23 @@ static __always_inline int lpm_hit(void *map, __u32 addr)
 	return val != 0;
 }
 
-static __always_inline int want_snat(const struct craba_cfg *cfg, const struct tuple *t)
+static __always_inline int masq_iface_ok(const struct craba_cfg *cfg, __u32 in_if)
+{
+	__u8 *hit;
+
+	if (!(cfg->flags & F_MASQ_IFACE))
+		return 1;
+	if (in_if == 0)
+		return 0;
+	hit = bpf_map_lookup_elem(&masq_ifindex, &in_if);
+	return hit != 0;
+}
+
+static __always_inline int want_snat(const struct craba_cfg *cfg, const struct tuple *t, __u32 in_if)
 {
 	if (!(cfg->flags & F_MASQ))
+		return 0;
+	if (!masq_iface_ok(cfg, in_if))
 		return 0;
 	if (cfg->flags & F_NOMASK_TO && lpm_hit(&nomask_dst, t->dst))
 		return 0;
@@ -445,9 +467,12 @@ static __always_inline int lpm6_hit(void *map, const __u32 addr[4])
 	return val != 0;
 }
 
-static __always_inline int want_snat6(const struct craba_cfg *cfg, const __u32 src[4], const __u32 dst[4])
+static __always_inline int want_snat6(const struct craba_cfg *cfg, const __u32 src[4],
+				      const __u32 dst[4], __u32 in_if)
 {
 	if (!(cfg->flags & F_MASQ6))
+		return 0;
+	if (!masq_iface_ok(cfg, in_if))
 		return 0;
 	if ((cfg->flags & F_NOMASK_TO6) && lpm6_hit(&nomask_dst6, dst))
 		return 0;
@@ -1040,7 +1065,8 @@ static __always_inline int drop_unknown4(struct __sk_buff *skb, const struct cra
 			stat_inc(ST_DROP);
 			return TC_ACT_SHOT;
 		}
-		if (is_forwarded(skb, t) && want_snat(cfg, t) && t->src != cfg->ext_ip) {
+		if (is_forwarded(skb, t) && want_snat(cfg, t, skb->ingress_ifindex) &&
+		    t->src != cfg->ext_ip) {
 			stat_inc(ST_DROP);
 			return TC_ACT_SHOT;
 		}
@@ -1293,7 +1319,8 @@ static __always_inline int craba_egress(struct __sk_buff *skb, __u32 family)
 			return TC_ACT_SHOT;
 		if (rc == -3) {
 			stat_inc(ST_FRAG);
-			if (forwarded && want_snat(cfg, &t) && t.src != cfg->ext_ip) {
+			if (forwarded && want_snat(cfg, &t, skb->ingress_ifindex) &&
+			    t.src != cfg->ext_ip) {
 				stat_inc(ST_DROP);
 				return TC_ACT_SHOT;
 			}
@@ -1326,7 +1353,7 @@ static __always_inline int craba_egress(struct __sk_buff *skb, __u32 family)
 		}
 	}
 
-	if (!want_snat(cfg, &t))
+	if (!want_snat(cfg, &t, skb->ingress_ifindex))
 		return TC_ACT_OK;
 	if (t.src == cfg->ext_ip)
 		return TC_ACT_OK;
@@ -1956,8 +1983,8 @@ static __always_inline int craba6(struct __sk_buff *skb, __u32 family, int egres
 		stat_inc(ST_FRAG);
 		if (v6_policy_drop(cfg, skb, src, dst, egress))
 			return TC_ACT_SHOT;
-		if (egress && skb->ingress_ifindex != 0 && want_snat6(cfg, src, dst) &&
-		    !ip6_eq(src, cfg->ext_ip6)) {
+		if (egress && skb->ingress_ifindex != 0 &&
+		    want_snat6(cfg, src, dst, skb->ingress_ifindex) && !ip6_eq(src, cfg->ext_ip6)) {
 			stat_inc(ST_DROP);
 			return TC_ACT_SHOT;
 		}
@@ -1982,7 +2009,8 @@ static __always_inline int craba6(struct __sk_buff *skb, __u32 family, int egres
 			stat_inc(ST_DROP);
 			return TC_ACT_SHOT;
 		}
-		if (egress && want_snat6(cfg, src, dst) && !ip6_eq(src, cfg->ext_ip6)) {
+		if (egress && want_snat6(cfg, src, dst, skb->ingress_ifindex) &&
+		    !ip6_eq(src, cfg->ext_ip6)) {
 			if (fix6_addr(skb, l4 + 2, src, cfg->ext_ip6, BPF_F_PSEUDO_HDR) < 0) {
 				stat_inc(ST_ERR);
 				return TC_ACT_SHOT;
@@ -2006,7 +2034,8 @@ static __always_inline int craba6(struct __sk_buff *skb, __u32 family, int egres
 			stat_inc(ST_DROP);
 			return TC_ACT_SHOT;
 		}
-		if (prc == -2 && egress && want_snat6(cfg, src, dst) && !ip6_eq(src, cfg->ext_ip6)) {
+		if (prc == -2 && egress && want_snat6(cfg, src, dst, skb->ingress_ifindex) &&
+		    !ip6_eq(src, cfg->ext_ip6)) {
 			stat_inc(ST_DROP);
 			return TC_ACT_SHOT;
 		}
@@ -2039,7 +2068,7 @@ static __always_inline int craba6(struct __sk_buff *skb, __u32 family, int egres
 	if (v6_policy_drop(cfg, skb, src, dst, egress))
 		return TC_ACT_SHOT;
 	if (egress) {
-		if (!want_snat6(cfg, src, dst))
+		if (!want_snat6(cfg, src, dst, skb->ingress_ifindex))
 			return TC_ACT_OK;
 		orig_sport = sport;
 		if (proto == CRABA_ICMP6)

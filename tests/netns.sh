@@ -300,6 +300,76 @@ PY
 [[ "$src" == "10.1.0.2" ]]
 ns kwan ip route del 10.1.0.0/24 via 10.2.0.1 || true
 
+echo "nat.ifaces masquerades from listed ingress"
+cat > "$DIR/r-wan.toml.tmp" <<'EOF'
+[nat]
+masquerade = true
+ifaces = ["r-lan"]
+
+[[map]]
+proto = "tcp"
+ext = "8080"
+dst = "10.1.0.2:80"
+EOF
+mv "$DIR/r-wan.toml.tmp" "$DIR/r-wan.toml"
+sleep 0.6
+src=$(ns krt python3 - <<'PY'
+import socket, os
+s = socket.socket(socket.AF_PACKET, socket.SOCK_RAW, socket.ntohs(3))
+s.bind(("r-wan", 0))
+s.settimeout(2)
+os.system("ip netns exec klan ping -c 1 -W 1 10.2.0.2 >/dev/null 2>&1 &")
+try:
+    while True:
+        data, _ = s.recvfrom(128)
+        if len(data) < 34 or data[12:14] != b"\x08\x00" or data[23] != 1:
+            continue
+        src = socket.inet_ntoa(data[26:30])
+        dst = socket.inet_ntoa(data[30:34])
+        if dst == "10.2.0.2":
+            print(src)
+            break
+except Exception:
+    print("missing")
+PY
+)
+[[ "$src" == "10.2.0.1" ]]
+
+echo "nat.ifaces skips other ingress"
+cat > "$DIR/r-wan.toml.tmp" <<'EOF'
+[nat]
+masquerade = true
+ifaces = ["lo"]
+
+[[map]]
+proto = "tcp"
+ext = "8080"
+dst = "10.1.0.2:80"
+EOF
+mv "$DIR/r-wan.toml.tmp" "$DIR/r-wan.toml"
+sleep 0.6
+src=$(ns krt python3 - <<'PY'
+import socket, os
+s = socket.socket(socket.AF_PACKET, socket.SOCK_RAW, socket.ntohs(3))
+s.bind(("r-wan", 0))
+s.settimeout(2)
+os.system("ip netns exec klan ping -c 1 -W 1 10.2.0.2 >/dev/null 2>&1 &")
+try:
+    while True:
+        data, _ = s.recvfrom(128)
+        if len(data) < 34 or data[12:14] != b"\x08\x00" or data[23] != 1:
+            continue
+        src = socket.inet_ntoa(data[26:30])
+        dst = socket.inet_ntoa(data[30:34])
+        if dst == "10.2.0.2":
+            print(src)
+            break
+except Exception:
+    print("missing")
+PY
+)
+[[ "$src" == "10.1.0.2" ]]
+
 echo "egress deny drops forwarded ping"
 cat > "$DIR/r-wan.toml.tmp" <<'EOF'
 [nat]

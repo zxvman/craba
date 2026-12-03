@@ -11,7 +11,7 @@ use aya::{Ebpf, Pod};
 
 use crate::config::{
     raw_ip, raw_port, Cidr4, Cidr6, CompiledFilter, CompiledFilter6, IfaceSpec, PortMap, PortMap6,
-    DNAT_MAX,
+    DNAT_MAX, MASQ_IFACE_MAX,
 };
 
 /// One process can BPF_PROG_LOAD the v6 filter classifier once. A second
@@ -55,6 +55,7 @@ const F_MASQ_FROM6: u32 = 128;
 const F_NOMASK_FROM6: u32 = 256;
 const F_NOMASK_TO6: u32 = 512;
 const F_HAIRPIN: u32 = 1024;
+const F_MASQ_IFACE: u32 = 2048;
 
 #[repr(C)]
 #[derive(Clone, Copy)]
@@ -227,6 +228,7 @@ pub struct Attached {
     lpm_src6: Vec<(u32, [u8; 16])>,
     lpm_nsrc6: Vec<(u32, [u8; 16])>,
     lpm_ndst6: Vec<(u32, [u8; 16])>,
+    masq_ifindex: Vec<u32>,
     filter6_claimed: bool,
 }
 
@@ -324,6 +326,7 @@ impl Attached {
             lpm_src6: Vec::new(),
             lpm_nsrc6: Vec::new(),
             lpm_ndst6: Vec::new(),
+            masq_ifindex: Vec::new(),
             filter6_claimed,
         })
     }
@@ -340,6 +343,7 @@ impl Attached {
         hairpin: bool,
         self_ip: Ipv4Addr,
         self_ip6: Option<Ipv6Addr>,
+        masq_ifindex: &[u32],
     ) -> Result<()> {
         let mut flags = 0u32;
         if spec.masquerade && !addr.is_unspecified() {
@@ -359,6 +363,9 @@ impl Attached {
         }
         if !spec.masq_from.is_empty() {
             flags |= F_MASQ_FROM;
+        }
+        if !spec.masq_ifaces.is_empty() {
+            flags |= F_MASQ_IFACE;
         }
         if !spec.nomask_from.is_empty() {
             flags |= F_NOMASK_FROM;
@@ -402,6 +409,7 @@ impl Attached {
         self.write_lpm6("masq_src6", &spec.masq_from6)?;
         self.write_lpm6("nomask_src6", &spec.nomask_from6)?;
         self.write_lpm6("nomask_dst6", &spec.nomask_to6)?;
+        self.write_masq_ifindex(masq_ifindex)?;
         self.write_dnat(&maps)?;
         self.write_dnat6(&maps6)?;
 
@@ -520,6 +528,35 @@ impl Attached {
         for i in filters.len()..16 {
             let _ = map.set(i as u32, empty, 0);
         }
+        Ok(())
+    }
+
+    fn write_masq_ifindex(&mut self, ifindexes: &[u32]) -> Result<()> {
+        if ifindexes.len() > MASQ_IFACE_MAX {
+            bail!("more than {MASQ_IFACE_MAX} nat.ifaces");
+        }
+        let mut map = BpfHash::<_, u32, u8>::try_from(
+            self.bpf
+                .map_mut("masq_ifindex")
+                .context("masq_ifindex")?,
+        )?;
+        let mut next = Vec::new();
+        for ifindex in ifindexes {
+            if *ifindex == 0 {
+                continue;
+            }
+            if next.contains(ifindex) {
+                continue;
+            }
+            map.insert(ifindex, 1, 0).context("insert masq_ifindex")?;
+            next.push(*ifindex);
+        }
+        for old in &self.masq_ifindex {
+            if !next.contains(old) {
+                let _ = map.remove(old);
+            }
+        }
+        self.masq_ifindex = next;
         Ok(())
     }
 

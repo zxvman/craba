@@ -14,7 +14,7 @@
 | --- | --- |
 | [安装](安装.md) | 编译、systemd、前台调试 |
 | [配置](配置.md) | `config.toml`、字段表、迁移 |
-| [伪装](伪装.md) | SNAT、masq_from / nomask_*、IPv6 |
+| [伪装](伪装.md) | SNAT、masq_from / ifaces / nomask_*、IPv6 |
 | [端口映射](端口映射.md) | `[[map]]` / `[[map6]]`、hairpin、allow_from |
 | [过滤](过滤.md) | allow / deny / mark，fwmark |
 | [策略路由](策略路由.md) | `[[rule]]` / `[[route]]` |
