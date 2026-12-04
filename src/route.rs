@@ -1,10 +1,9 @@
 use std::collections::BTreeSet;
 
-use anyhow::{Context, Result};
-use serde_json::Value;
+use anyhow::Result;
 
 use crate::config::{FromRule, OwnedRoute, RULE_PREF_BASE, RULE_PREF_END};
-use crate::ipcmd::{ip, ip_out};
+use crate::nl;
 
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord)]
 pub struct LiveRule {
@@ -82,7 +81,7 @@ pub fn sync(rules: &[LiveRule], routes: &BTreeSet<LiveRoute>) -> Result<()> {
     let current_rules = list_rules()?;
     for rule in &current_rules {
         if !rules.contains(rule) {
-            ip(&["rule", "del", "pref", &rule.pref.to_string()])?;
+            nl::rule_del_pref(rule.pref)?;
             log(format!(
                 "rule del pref={} from={} table={}",
                 rule.pref, rule.cidr, rule.table
@@ -91,15 +90,9 @@ pub fn sync(rules: &[LiveRule], routes: &BTreeSet<LiveRoute>) -> Result<()> {
     }
     for rule in rules {
         if !current_rules.contains(rule) {
-            let pref = rule.pref.to_string();
-            let table = rule.table.to_string();
-            if let Err(err) = ip(&[
-                "rule", "add", "pref", &pref, "from", &rule.cidr, "lookup", &table, "proto", "200",
-            ]) {
+            if let Err(err) = nl::rule_add(rule.pref, &rule.cidr, rule.table, Some(200)) {
                 eprintln!("craba: rule add with proto 200 failed ({err:#}), retrying");
-                ip(&[
-                    "rule", "add", "pref", &pref, "from", &rule.cidr, "lookup", &table,
-                ])?;
+                nl::rule_add(rule.pref, &rule.cidr, rule.table, None)?;
             }
             log(format!(
                 "rule add pref={} from={} table={}",
@@ -124,7 +117,7 @@ pub fn sync(rules: &[LiveRule], routes: &BTreeSet<LiveRoute>) -> Result<()> {
 
 pub fn sweep_startup() -> Result<()> {
     for rule in list_rules()? {
-        ip(&["rule", "del", "pref", &rule.pref.to_string()])?;
+        nl::rule_del_pref(rule.pref)?;
         log(format!("rule sweep pref={}", rule.pref));
     }
     for route in list_routes()? {
@@ -134,17 +127,7 @@ pub fn sweep_startup() -> Result<()> {
 }
 
 fn add_route(route: &LiveRoute) -> Result<()> {
-    let table = route.table.to_string();
-    let mut args = vec!["route", "replace", route.cidr.as_str()];
-    let via;
-    if let Some(gw) = &route.via {
-        via = gw.clone();
-        args.extend(["via", via.as_str(), "dev", route.dev.as_str()]);
-    } else {
-        args.extend(["dev", route.dev.as_str()]);
-    }
-    args.extend(["table", table.as_str(), "proto", "200"]);
-    ip(&args)?;
+    nl::route_replace(&route.cidr, route.via.as_deref(), &route.dev, route.table)?;
     log(format!(
         "route add {} dev {} via {} table {}",
         route.cidr,
@@ -156,17 +139,7 @@ fn add_route(route: &LiveRoute) -> Result<()> {
 }
 
 fn delete_route(route: &LiveRoute) -> Result<()> {
-    let table = route.table.to_string();
-    let mut args = vec!["route", "del", route.cidr.as_str()];
-    let via;
-    if let Some(gw) = &route.via {
-        via = gw.clone();
-        args.extend(["via", via.as_str(), "dev", route.dev.as_str()]);
-    } else {
-        args.extend(["dev", route.dev.as_str()]);
-    }
-    args.extend(["table", table.as_str(), "proto", "200"]);
-    ip(&args)?;
+    nl::route_delete(&route.cidr, route.via.as_deref(), &route.dev, route.table)?;
     log(format!(
         "route del {} dev {} table {}",
         route.cidr, route.dev, route.table
@@ -175,88 +148,39 @@ fn delete_route(route: &LiveRoute) -> Result<()> {
 }
 
 fn list_rules() -> Result<Vec<LiveRule>> {
-    let text = ip_out(&["-j", "rule", "show"])?;
-    let json: Value = serde_json::from_str(&text).context("ip rule json")?;
     let mut rules = Vec::new();
-    for item in json.as_array().context("ip rule array")? {
-        let Some(pref) = item.get("priority").and_then(|v| v.as_u64()) else {
-            continue;
-        };
-        if !(RULE_PREF_BASE as u64..=RULE_PREF_END as u64).contains(&pref) {
+    for rule in nl::list_rules()? {
+        if !(RULE_PREF_BASE..=RULE_PREF_END).contains(&rule.pref) {
             continue;
         }
-        if let Some(proto) = json_u32(item.get("protocol")) {
-            if proto != 200 && proto != 0 {
-                continue;
-            }
-        } else if let Some(proto) = item.get("protocol").and_then(|v| v.as_str()) {
-            if proto != "200" && proto != "unspec" && proto != "kernel" {
-                // keep pref-range rules without proto tag for compatibility
-                if proto != "static" {
-                    continue;
-                }
-            }
-        }
-        let Some(src) = item.get("src").and_then(|v| v.as_str()) else {
-            continue;
-        };
-        if src == "all" {
+        // proto 200 is ours. 0, kernel (2) and static (4) stay so an older
+        // rule written before the proto attribute existed is still swept.
+        if !matches!(rule.proto, None | Some(0) | Some(2) | Some(4) | Some(200)) {
             continue;
         }
-        let cidr = match item.get("srclen").and_then(|v| v.as_u64()) {
-            Some(len) => format!("{src}/{len}"),
-            None => src.to_string(),
-        };
-        let Some(table) = json_u32(item.get("table")) else {
-            continue;
-        };
         rules.push(LiveRule {
-            pref: pref as u32,
-            cidr,
-            table,
+            pref: rule.pref,
+            cidr: rule.cidr,
+            table: rule.table,
         });
     }
     Ok(rules)
 }
 
 fn list_routes() -> Result<BTreeSet<LiveRoute>> {
-    let text = ip_out(&["-j", "route", "show", "table", "all", "proto", "200"])?;
-    if text.trim().is_empty() {
-        return Ok(BTreeSet::new());
-    }
-    let json: Value = serde_json::from_str(&text).context("ip route json")?;
     let mut routes = BTreeSet::new();
-    for item in json.as_array().unwrap_or(&Vec::new()) {
-        let Some(dev) = item.get("dev").and_then(|v| v.as_str()) else {
+    for route in nl::list_routes()? {
+        if route.proto != 200 {
             continue;
-        };
-        let Some(table) = json_u32(item.get("table")) else {
-            continue;
-        };
-        let cidr = match item.get("dst").and_then(|v| v.as_str()) {
-            None | Some("default") => "0.0.0.0/0".to_string(),
-            Some(dst) => dst.to_string(),
-        };
-        let via = item
-            .get("gateway")
-            .and_then(|v| v.as_str())
-            .map(|s| s.to_string());
+        }
         routes.insert(LiveRoute {
-            cidr,
-            via,
-            dev: dev.to_string(),
-            table,
+            cidr: route.cidr,
+            via: route.via,
+            dev: route.dev,
+            table: route.table,
         });
     }
     Ok(routes)
-}
-
-fn json_u32(value: Option<&Value>) -> Option<u32> {
-    let value = value?;
-    if let Some(n) = value.as_u64() {
-        return u32::try_from(n).ok();
-    }
-    value.as_str()?.parse().ok()
 }
 
 fn log(line: String) {

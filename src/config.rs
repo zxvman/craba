@@ -1563,7 +1563,10 @@ steer_via = "10.0.0.1"
         )
         .unwrap();
         assert_eq!(spec.steer_from, vec!["podman1".to_string()]);
-        assert_eq!(spec.steer_via.unwrap(), "10.0.0.1".parse::<Ipv4Addr>().unwrap());
+        assert_eq!(
+            spec.steer_via.unwrap(),
+            "10.0.0.1".parse::<Ipv4Addr>().unwrap()
+        );
         assert!(parse_toml("wg0", "steer_from = [\"wg0\"]\n").is_err());
     }
 

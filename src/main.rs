@@ -1,8 +1,8 @@
 mod config;
 mod control;
 mod dataplane;
-mod ipcmd;
 mod link;
+mod nl;
 mod route;
 mod watch;
 
@@ -336,6 +336,7 @@ fn reconcile(
     let specs = load_path(dir)?;
     let extra_all = overlay.lock().unwrap().clone();
     let mut ready: HashMap<String, (IfaceSpec, link::LinkAddr)> = HashMap::new();
+    let mut hold: HashSet<String> = HashSet::new();
     let mut rule_inputs: Vec<(String, FromRule)> = Vec::new();
     let mut route_inputs: Vec<(String, OwnedRoute)> = Vec::new();
     if cache.inspect_due {
@@ -346,6 +347,9 @@ fn reconcile(
         match cache.inspect(&spec.name) {
             Err(err) => {
                 eprintln!("craba: skip {}: {err:#}", spec.name);
+                if live.contains_key(&spec.name) {
+                    hold.insert(spec.name.clone());
+                }
                 continue;
             }
             Ok(Presence::Missing) => {}
@@ -400,7 +404,7 @@ fn reconcile(
 
     let gone: Vec<String> = live
         .keys()
-        .filter(|name| !ready.contains_key(*name))
+        .filter(|name| !ready.contains_key(*name) && !hold.contains(*name))
         .cloned()
         .collect();
     for name in gone {

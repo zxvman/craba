@@ -548,9 +548,7 @@ impl Attached {
             bail!("more than {MASQ_IFACE_MAX} nat.ifaces");
         }
         let mut map = BpfHash::<_, u32, u8>::try_from(
-            self.bpf
-                .map_mut("masq_ifindex")
-                .context("masq_ifindex")?,
+            self.bpf.map_mut("masq_ifindex").context("masq_ifindex")?,
         )?;
         let mut next = Vec::new();
         for ifindex in ifindexes {
@@ -999,7 +997,8 @@ impl Steered {
         if via.is_some() {
             flags |= STEER_VIA4;
         }
-        let mut map = Array::<_, SteerCfg>::try_from(self.bpf.map_mut("steer_map").context("steer_map")?)?;
+        let mut map =
+            Array::<_, SteerCfg>::try_from(self.bpf.map_mut("steer_map").context("steer_map")?)?;
         map.set(
             0,
             SteerCfg {
