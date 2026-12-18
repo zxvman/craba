@@ -1,47 +1,64 @@
 # /usr/local/etc/craba/config.toml  （优先）
 # /etc/craba/config.toml            （前者不在时才读）
-# craba -c 读指定的这一份。目录里其它 *.toml 不会自动加载。
-# 网卡名写在 name 里，不要写成 [iface.enp2s0]（vlan.100 这种带点的名字会拆坏）。
-
-[[iface]]
-name = "enp2s0"
-# steer_from = ["podman1"]
-# steer_via = "192.168.5.1"
-
-[[iface.map]]
-proto = "tcp"
-ext = "8080"
-dst = "10.10.10.20:80"
-
-[[iface.map]]
-proto = "tcp"
-ext = "2283"
-dst = "10.10.10.10:2283"
-
-[[iface.map]]
-proto = "tcp"
-ext = "8096"
-dst = "10.10.10.7:8096"
-
-# 另一块出口可以写另一套策略。没有 [[iface]] 的网卡不会挂 TC。
-# [[iface]]
-# name = "wg0"
+# craba -c 读指定的这一份。
 #
-# [iface.nat]
-# masquerade = true
-# masq_from = ["10.10.10.0/24"]
-# ifaces = ["podman1"]
-#
-# 按 IP / 端口 / skb fwmark 拦截（deny）或打 mark。mark 写成十进制或 "0x200"。
-# [[iface.filter]]
-# action = "mark"
-# dir = "ingress"
-# from = "10.10.10.0/24"
-# set_mark = "0x200"
-#
-# [[iface.filter]]
-# action = "deny"
-# dir = "egress"
-# proto = "tcp"
-# dport = ["443"]
-# mark = "0x200"
+# 规则按数字 ID 升序匹配，命中终结动作即停止。规则 ID 会显示在事件日志、STATS 和 TUI。
+# 挂载点从规则的 iif / oif 自动推断（iif -> 入方向，oif -> 出方向）；
+# 所有规则都没有 iif / oif 时，使用默认路由出口网卡的出方向。
+# 没有 iif / oif 的规则会挂到所有已推断出的挂载点上。
+
+version = 1
+
+# 已建立的连接直接放行。ID 小的先匹配，通常放在前面。
+[rules.10]
+tag = "ct-ok"
+ct_state = ["established", "related"]
+action = "accept"
+
+# 局域网桥 br0 进来的转发放行，只对出 enp2s0 的包。
+[rules.100]
+tag = "lan-wan"
+iif = "br0"
+oif = "enp2s0"
+saddr = "10.10.10.0/24"
+action = "accept"
+
+# 端口映射：入 enp2s0 的 TCP 8080 / 8443 转到 10.10.10.20:80。
+[rules.200]
+tag = "web-dnat"
+iif = "enp2s0"
+proto = "tcp"
+dport = [8080, 8443]
+action = { type = "dnat", to = "10.10.10.20:80" }
+
+# 令牌桶限速：每分钟 5 个包，突发 10 个；超限丢弃并计入 limit。
+[rules.300]
+tag = "ssh-limit"
+proto = "tcp"
+dport = 22
+action = { type = "limit", rate = "5/minute", burst = 10 }
+
+# 直接丢弃并计入 reject。
+[rules.350]
+tag = "no-telnet"
+proto = "tcp"
+dport = 23
+action = "reject"
+
+# 给访问 VPN 网段的包打 fwmark，后续可配合 ip rule fwmark 策略路由。
+[rules.400]
+tag = "vpn-mark"
+daddr = "10.8.0.0/24"
+action = { type = "mark", fwmark = "0x100" }
+
+# 从 enp2s0 出去、源在容器网段的包做伪装。
+[rules.500]
+tag = "masq"
+oif = "enp2s0"
+saddr = "10.10.10.0/24"
+action = { type = "snat", mode = "masquerade" }
+
+# 链尾默认丢弃；改成 "accept" 则默认放行。
+[rules.9999]
+tag = "default"
+action = "drop"

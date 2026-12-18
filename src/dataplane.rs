@@ -3,7 +3,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 
 use anyhow::{bail, Context, Result};
 use aya::maps::lpm_trie::{Key as LpmKey, LpmTrie};
-use aya::maps::{Array, HashMap as BpfHash, PerCpuArray};
+use aya::maps::{Array, HashMap as BpfHash, MapData, PerCpuArray, RingBuf};
 use aya::programs::links::LinkOrder;
 use aya::programs::tc::{qdisc_add_clsact, SchedClassifierLink, TcAttachOptions};
 use aya::programs::{SchedClassifier, TcAttachType};
@@ -124,6 +124,11 @@ struct FilterRule {
     match_mask: u32,
     set_mark: u32,
     set_mask: u32,
+    limit_interval_ns: u64,
+    limit_burst: u32,
+    pad2: u32,
+    iif_ifindex: u32,
+    ct_mask: u32,
 }
 
 #[repr(C)]
@@ -145,6 +150,11 @@ struct Filter6Rule {
     match_mask: u32,
     set_mark: u32,
     set_mask: u32,
+    limit_interval_ns: u64,
+    limit_burst: u32,
+    pad2: u32,
+    iif_ifindex: u32,
+    ct_mask: u32,
 }
 
 #[repr(C)]
@@ -222,6 +232,40 @@ unsafe impl Pod for CtVal {}
 unsafe impl Pod for Ct6Key {}
 unsafe impl Pod for Ct6Val {}
 
+#[repr(C)]
+#[derive(Clone, Copy)]
+struct RuleStat {
+    hits: u64,
+    bytes: u64,
+    last_ns: u64,
+}
+
+#[repr(C)]
+#[derive(Clone, Copy)]
+struct HookStat {
+    pkts: u64,
+    bytes: u64,
+}
+
+unsafe impl Pod for RuleStat {}
+unsafe impl Pod for HookStat {}
+
+#[repr(C)]
+#[derive(Clone, Copy, Default)]
+pub struct TraceEvent {
+    pub ts: u64,
+    pub rule: u32,
+    pub pkt_len: u32,
+    pub saddr: [u32; 4],
+    pub daddr: [u32; 4],
+    pub sport: u16,
+    pub dport: u16,
+    pub proto: u8,
+    pub action: u8,
+    pub dir: u8,
+    pub family: u8,
+}
+
 pub struct Attached {
     bpf: Ebpf,
     _filter6_egress: Option<SchedClassifierLink>,
@@ -242,6 +286,7 @@ pub struct Attached {
     lpm_ndst6: Vec<(u32, [u8; 16])>,
     masq_ifindex: Vec<u32>,
     filter6_claimed: bool,
+    ring: RingBuf<MapData>,
 }
 
 impl Drop for Attached {
@@ -262,6 +307,10 @@ impl Attached {
         }
         let aligned = BPF_OBJ.to_vec();
         let mut bpf = Ebpf::load(&aligned).map_err(|err| anyhow::anyhow!("{err:?}"))?;
+        let ring = match bpf.take_map("events") {
+            Some(map) => RingBuf::try_from(map).context("ringbuf")?,
+            None => bail!("missing events map"),
+        };
         let (egress_name, ingress_name, egress6, ingress6, filter6_eg, filter6_in) = if l3_off == 0
         {
             (
@@ -340,6 +389,7 @@ impl Attached {
             lpm_ndst6: Vec::new(),
             masq_ifindex: Vec::new(),
             filter6_claimed,
+            ring,
         })
     }
 
@@ -467,6 +517,11 @@ impl Attached {
                 match_mask: f.match_mask,
                 set_mark: f.set_mark,
                 set_mask: f.set_mask,
+                limit_interval_ns: f.limit_interval_ns,
+                limit_burst: f.limit_burst,
+                pad2: 0,
+                iif_ifindex: f.iif_ifindex,
+                ct_mask: f.ct_mask,
             };
             map.set(i as u32, rule, 0)?;
         }
@@ -487,6 +542,11 @@ impl Attached {
             match_mask: 0,
             set_mark: 0,
             set_mask: 0,
+            limit_interval_ns: 0,
+            limit_burst: 0,
+            pad2: 0,
+            iif_ifindex: 0,
+            ct_mask: 0,
         };
         for i in filters.len()..64 {
             let _ = map.set(i as u32, empty, 0);
@@ -516,6 +576,11 @@ impl Attached {
                 match_mask: f.match_mask,
                 set_mark: f.set_mark,
                 set_mask: f.set_mask,
+                limit_interval_ns: f.limit_interval_ns,
+                limit_burst: f.limit_burst,
+                pad2: 0,
+                iif_ifindex: f.iif_ifindex,
+                ct_mask: f.ct_mask,
             };
             map.set(i as u32, rule, 0)?;
         }
@@ -536,6 +601,11 @@ impl Attached {
             match_mask: 0,
             set_mark: 0,
             set_mask: 0,
+            limit_interval_ns: 0,
+            limit_burst: 0,
+            pad2: 0,
+            iif_ifindex: 0,
+            ct_mask: 0,
         };
         for i in filters.len()..16 {
             let _ = map.set(i as u32, empty, 0);
@@ -893,13 +963,63 @@ impl Attached {
         }
     }
 
-    pub fn stats(&self) -> Result<[u64; 8]> {
+    pub fn stats(&self) -> Result<[u64; 10]> {
         let stats = PerCpuArray::<_, u64>::try_from(self.bpf.map("stats").context("stats")?)?;
-        let mut out = [0u64; 8];
-        for idx in 0..8u32 {
+        let mut out = [0u64; 10];
+        for idx in 0..10u32 {
             if let Ok(values) = stats.get(&idx, 0) {
                 out[idx as usize] = values.iter().copied().sum();
             }
+        }
+        Ok(out)
+    }
+
+    pub fn hook_stats(&self) -> Result<[(u64, u64); 2]> {
+        let stats = PerCpuArray::<_, HookStat>::try_from(
+            self.bpf.map("hook_stats").context("hook_stats")?,
+        )?;
+        let mut out = [(0u64, 0u64); 2];
+        for idx in 0..2u32 {
+            if let Ok(values) = stats.get(&idx, 0) {
+                for value in values.iter() {
+                    out[idx as usize].0 += value.pkts;
+                    out[idx as usize].1 += value.bytes;
+                }
+            }
+        }
+        Ok(out)
+    }
+
+    pub fn rule_stats(&self) -> Result<Vec<(u64, u64, u64)>> {
+        let stats = PerCpuArray::<_, RuleStat>::try_from(
+            self.bpf.map("rule_stats").context("rule_stats")?,
+        )?;
+        let mut out = vec![(0u64, 0u64, 0u64); 80];
+        for idx in 0..80u32 {
+            if let Ok(values) = stats.get(&idx, 0) {
+                for value in values.iter() {
+                    out[idx as usize].0 += value.hits;
+                    out[idx as usize].1 += value.bytes;
+                    out[idx as usize].2 = out[idx as usize].2.max(value.last_ns);
+                }
+            }
+        }
+        Ok(out)
+    }
+
+    pub fn drain_events(&mut self) -> Result<Vec<TraceEvent>> {
+        let mut out = Vec::new();
+        let mut guard = 0usize;
+        while let Some(sample) = self.ring.next() {
+            guard += 1;
+            if guard > 8192 {
+                break;
+            }
+            if sample.len() < std::mem::size_of::<TraceEvent>() {
+                continue;
+            }
+            let ev = unsafe { std::ptr::read_unaligned(sample.as_ptr().cast::<TraceEvent>()) };
+            out.push(ev);
         }
         Ok(out)
     }

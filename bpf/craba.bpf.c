@@ -62,6 +62,8 @@
 #define ACT_ALLOW 0
 #define ACT_DENY 1
 #define ACT_MARK 2
+#define ACT_REJECT 3
+#define ACT_LIMIT 4
 #define CT_SYN 1
 
 #define ST_SNAT 0
@@ -72,6 +74,8 @@
 #define ST_FRAG 5
 #define ST_ICMPERR 6
 #define ST_HAIRPIN 7
+#define ST_REJECT 8
+#define ST_LIMIT 9
 
 struct craba_cfg {
 	__u32 ext_ip;
@@ -177,6 +181,11 @@ struct filter_rule {
 	__u32 match_mask;
 	__u32 set_mark;
 	__u32 set_mask;
+	__u64 limit_interval_ns;
+	__u32 limit_burst;
+	__u32 pad2;
+	__u32 iif_ifindex;
+	__u32 ct_mask;
 };
 
 struct filter6_rule {
@@ -196,6 +205,41 @@ struct filter6_rule {
 	__u32 match_mask;
 	__u32 set_mark;
 	__u32 set_mask;
+	__u64 limit_interval_ns;
+	__u32 limit_burst;
+	__u32 pad2;
+	__u32 iif_ifindex;
+	__u32 ct_mask;
+};
+
+struct limit_state {
+	__u64 last_ns;
+	__u64 credit_ns;
+};
+
+struct rule_stat {
+	__u64 hits;
+	__u64 bytes;
+	__u64 last_ns;
+};
+
+struct hook_stat {
+	__u64 pkts;
+	__u64 bytes;
+};
+
+struct trace_event {
+	__u64 ts;
+	__u32 rule;
+	__u32 pkt_len;
+	__u32 saddr[4];
+	__u32 daddr[4];
+	__u16 sport;
+	__u16 dport;
+	__u8 proto;
+	__u8 action;
+	__u8 dir;
+	__u8 family;
 };
 
 struct frag_key {
@@ -381,16 +425,154 @@ struct {
 
 struct {
 	__uint(type, BPF_MAP_TYPE_PERCPU_ARRAY);
-	__uint(max_entries, 8);
+	__uint(max_entries, 10);
 	__type(key, __u32);
 	__type(value, __u64);
 } stats SEC(".maps");
+
+struct {
+	__uint(type, BPF_MAP_TYPE_PERCPU_ARRAY);
+	__uint(max_entries, 64);
+	__type(key, __u32);
+	__type(value, struct limit_state);
+} limit_map SEC(".maps");
+
+struct {
+	__uint(type, BPF_MAP_TYPE_PERCPU_ARRAY);
+	__uint(max_entries, 16);
+	__type(key, __u32);
+	__type(value, struct limit_state);
+} limit6_map SEC(".maps");
+
+struct {
+	__uint(type, BPF_MAP_TYPE_PERCPU_ARRAY);
+	__uint(max_entries, 80);
+	__type(key, __u32);
+	__type(value, struct rule_stat);
+} rule_stats SEC(".maps");
+
+struct {
+	__uint(type, BPF_MAP_TYPE_PERCPU_ARRAY);
+	__uint(max_entries, 2);
+	__type(key, __u32);
+	__type(value, struct hook_stat);
+} hook_stats SEC(".maps");
+
+struct {
+	__uint(type, BPF_MAP_TYPE_RINGBUF);
+	__uint(max_entries, 256 * 1024);
+} events SEC(".maps");
 
 static __always_inline void stat_inc(__u32 idx)
 {
 	__u64 *val = bpf_map_lookup_elem(&stats, &idx);
 	if (val)
 		*val += 1;
+}
+
+static __noinline int limit_allow(int is6, __u32 idx, __u64 interval_ns, __u32 burst)
+{
+	struct limit_state *st;
+	__u64 now, max_credit, delta;
+
+	if (interval_ns == 0 || burst == 0)
+		return 1;
+	st = is6 ? bpf_map_lookup_elem(&limit6_map, &idx)
+		 : bpf_map_lookup_elem(&limit_map, &idx);
+	if (!st)
+		return 1;
+	max_credit = interval_ns * (__u64)burst;
+	now = bpf_ktime_get_ns();
+	if (st->last_ns == 0) {
+		st->last_ns = now;
+		st->credit_ns = max_credit;
+	} else {
+		delta = now > st->last_ns ? now - st->last_ns : 0;
+		st->last_ns = now;
+		if (delta > max_credit)
+			delta = max_credit;
+		if (st->credit_ns > max_credit - delta)
+			st->credit_ns = max_credit;
+		else
+			st->credit_ns += delta;
+	}
+	if (st->credit_ns >= interval_ns) {
+		st->credit_ns -= interval_ns;
+		return 1;
+	}
+	return 0;
+}
+
+static __noinline int rule_stat_inc(__u32 idx, __u32 bytes)
+{
+	struct rule_stat *st = bpf_map_lookup_elem(&rule_stats, &idx);
+
+	if (!st)
+		return 0;
+	st->hits += 1;
+	st->bytes += bytes;
+	st->last_ns = bpf_ktime_get_ns();
+	return 0;
+}
+
+static __always_inline void hook_stat_inc(int egress, __u32 bytes)
+{
+	__u32 idx = egress ? 0 : 1;
+	struct hook_stat *st = bpf_map_lookup_elem(&hook_stats, &idx);
+
+	if (st) {
+		st->pkts += 1;
+		st->bytes += bytes;
+	}
+}
+
+static __always_inline void emit_event4(struct __sk_buff *skb, __u32 rule, __u8 action,
+					__u8 dir, const struct tuple *t)
+{
+	struct trace_event *e = bpf_ringbuf_reserve(&events, sizeof(*e), 0);
+
+	if (!e)
+		return;
+	e->ts = bpf_ktime_get_ns();
+	e->rule = rule;
+	e->pkt_len = skb->len;
+	e->saddr[0] = t->src;
+	e->saddr[1] = 0;
+	e->saddr[2] = 0;
+	e->saddr[3] = 0;
+	e->daddr[0] = t->dst;
+	e->daddr[1] = 0;
+	e->daddr[2] = 0;
+	e->daddr[3] = 0;
+	e->sport = t->sport;
+	e->dport = t->dport;
+	e->proto = t->proto;
+	e->action = action;
+	e->dir = dir;
+	e->family = 4;
+	bpf_ringbuf_submit(e, 0);
+}
+
+static __always_inline void emit_event6(struct __sk_buff *skb, __u32 rule, __u8 action,
+					__u8 dir, const __u32 src[4], const __u32 dst[4],
+					__u16 sport, __u16 dport, __u8 proto)
+{
+	struct trace_event *e = bpf_ringbuf_reserve(&events, sizeof(*e), 0);
+
+	if (!e)
+		return;
+	e->ts = bpf_ktime_get_ns();
+	e->rule = rule;
+	e->pkt_len = skb->len;
+	__builtin_memcpy(e->saddr, src, 16);
+	__builtin_memcpy(e->daddr, dst, 16);
+	e->sport = sport;
+	e->dport = dport;
+	e->proto = proto;
+	e->action = action;
+	e->dir = dir;
+	e->family = 6;
+	bpf_ringbuf_submit(e, 0);
 }
 
 static __always_inline struct craba_cfg *load_cfg(void)
@@ -520,10 +702,17 @@ static __always_inline int mark_hit(__u32 skb_mark, __u32 match_mark, __u32 matc
 }
 
 static __always_inline int filter_hit(const struct filter_rule *r, const struct tuple *t, __u8 dir,
-				      __u32 skb_mark)
+				      __u32 skb_mark, __u32 iif, int has_ct)
 {
 	if (r->dir != dir)
 		return 0;
+	if (r->iif_ifindex && iif != r->iif_ifindex)
+		return 0;
+	if (r->ct_mask) {
+		__u32 st = has_ct ? 6u : 1u;
+		if (!(st & r->ct_mask))
+			return 0;
+	}
 	if (r->proto && r->proto != t->proto)
 		return 0;
 	if ((t->src & r->from_mask) != r->from)
@@ -553,10 +742,17 @@ static __always_inline int ip6_masked_eq(const __u32 a[4], const __u32 net[4], c
 
 static __always_inline int filter6_hit(const struct filter6_rule *r, const __u32 src[4],
 				       const __u32 dst[4], __u16 sport, __u16 dport, __u8 proto,
-				       __u8 dir, __u32 skb_mark)
+				       __u8 dir, __u32 skb_mark, __u32 iif, int has_ct)
 {
 	if (r->dir != dir)
 		return 0;
+	if (r->iif_ifindex && iif != r->iif_ifindex)
+		return 0;
+	if (r->ct_mask) {
+		__u32 st = has_ct ? 6u : 1u;
+		if (!(st & r->ct_mask))
+			return 0;
+	}
 	if (r->proto && r->proto != proto)
 		return 0;
 	if (!ip6_masked_eq(src, r->from, r->from_mask))
@@ -582,6 +778,7 @@ struct filter6_args {
 	__u8 proto;
 	__u8 dir;
 	__u8 explicit_only;
+	__u8 has_ct;
 };
 
 static __always_inline int filter6_slot(__u32 i, __u32 n, const struct filter6_args *a)
@@ -594,7 +791,8 @@ static __always_inline int filter6_slot(__u32 i, __u32 n, const struct filter6_a
 	r = bpf_map_lookup_elem(&filter6_map, &i);
 	if (!r)
 		return -1;
-	if (filter6_hit(r, a->src, a->dst, a->sport, a->dport, a->proto, a->dir, skb_mark)) {
+	if (filter6_hit(r, a->src, a->dst, a->sport, a->dport, a->proto, a->dir, skb_mark,
+			a->skb ? a->skb->ingress_ifindex : 0, a->has_ct)) {
 		if (r->action == ACT_MARK) {
 			apply_set_mark(a->skb, r->set_mark, r->set_mask);
 			return ACT_ALLOW;
@@ -621,11 +819,11 @@ static __always_inline int filter_decide6(struct filter6_args *a)
 	n = cfg->nfilter6;
 	if (n > 16)
 		n = 16;
-#define FILTER6_TRY(i)                  \
-	do {                            \
-		act = filter6_slot((i), n, a); \
-		if (act >= 0)           \
-			return act;     \
+#define FILTER6_TRY(i)                                        \
+	do {                                                  \
+		act = filter6_slot((i), n, a);                \
+		if (act >= 0)                                 \
+			return (((int)(i) + 1) << 8) | (act & 0xff); \
 	} while (0)
 	FILTER6_TRY(0);
 	FILTER6_TRY(1);
@@ -666,14 +864,55 @@ static __always_inline int v6_denied(const struct craba_cfg *cfg, struct __sk_bu
 	a.proto = proto;
 	a.dir = egress ? DIR_EGRESS : DIR_INGRESS;
 	a.explicit_only = explicit_only ? 1 : 0;
-	if (filter_decide6(&a) != ACT_DENY)
-		return 0;
-	stat_inc(ST_DROP);
-	return 1;
+	{
+		struct ct6_key ck = {};
+		struct ct6_val *ct;
+
+		__builtin_memcpy(ck.src, src, 16);
+		__builtin_memcpy(ck.dst, dst, 16);
+		ck.sport = sport;
+		ck.dport = dport;
+		ck.proto = proto;
+		ct = bpf_map_lookup_elem(&ct6_map, &ck);
+		a.has_ct = (ct && ct->gen == cfg->gen) ? 1 : 0;
+	}
+	{
+		int ret = filter_decide6(&a);
+		int act = ret & 0xff;
+		__u32 hit = (__u32)ret >> 8;
+
+		if (hit > 0) {
+			hit -= 1;
+			if (act == ACT_LIMIT) {
+				struct filter6_rule *r = bpf_map_lookup_elem(&filter6_map, &hit);
+
+				if (r && limit_allow(1, hit, r->limit_interval_ns, r->limit_burst))
+					act = ACT_ALLOW;
+			}
+			if (skb)
+				rule_stat_inc(64 + hit, skb->len);
+			if (skb && (act == ACT_DENY || act == ACT_REJECT || act == ACT_LIMIT))
+				emit_event6(skb, hit, act, a.dir, a.src, a.dst, a.sport, a.dport,
+					    a.proto);
+		}
+		if (act == ACT_DENY) {
+			stat_inc(ST_DROP);
+			return 1;
+		}
+		if (act == ACT_REJECT) {
+			stat_inc(ST_REJECT);
+			return 1;
+		}
+		if (act == ACT_LIMIT) {
+			stat_inc(ST_LIMIT);
+			return 1;
+		}
+	}
+	return 0;
 }
 
 static __always_inline int filter_slot(__u32 i, __u32 n, const struct tuple *t, __u8 dir,
-				       struct __sk_buff *skb)
+				       struct __sk_buff *skb, int has_ct)
 {
 	struct filter_rule *r;
 
@@ -682,7 +921,7 @@ static __always_inline int filter_slot(__u32 i, __u32 n, const struct tuple *t, 
 	r = bpf_map_lookup_elem(&filter_map, &i);
 	if (!r)
 		return -1;
-	if (filter_hit(r, t, dir, skb->mark)) {
+	if (filter_hit(r, t, dir, skb->mark, skb->ingress_ifindex, has_ct)) {
 		if (r->action == ACT_MARK) {
 			apply_set_mark(skb, r->set_mark, r->set_mask);
 			return ACT_ALLOW;
@@ -695,18 +934,19 @@ static __always_inline int filter_slot(__u32 i, __u32 n, const struct tuple *t, 
 /* Walk slots by constant index. A C loop trips the 6.12 verifier
  * ("infinite loop detected") even with a 64-iteration bound. */
 static __always_inline int filter_decide(const struct craba_cfg *cfg, const struct tuple *t,
-					 __u8 dir, struct __sk_buff *skb, int explicit_only)
+					 __u8 dir, struct __sk_buff *skb, int explicit_only,
+					 int has_ct)
 {
 	__u32 n = cfg->nfilter;
 	int act;
 
 	if (n > 64)
 		n = 64;
-#define FILTER_TRY(i)                              \
-	do {                                       \
-		act = filter_slot((i), n, t, dir, skb); \
-		if (act >= 0)                      \
-			return act;                \
+#define FILTER_TRY(i)                                        \
+	do {                                                 \
+		act = filter_slot((i), n, t, dir, skb, has_ct); \
+		if (act >= 0)                                \
+			return (((int)(i) + 1) << 8) | (act & 0xff); \
 	} while (0)
 	FILTER_TRY(0);
 	FILTER_TRY(1);
@@ -781,10 +1021,35 @@ static __always_inline int filter_decide(const struct craba_cfg *cfg, const stru
 }
 
 static __always_inline int filter_drop(struct __sk_buff *skb, const struct craba_cfg *cfg,
-				       const struct tuple *t, __u8 dir, int explicit_only)
+				       const struct tuple *t, __u8 dir, int explicit_only,
+				       int has_ct)
 {
-	if (filter_decide(cfg, t, dir, skb, explicit_only) == ACT_DENY) {
+	int ret = filter_decide(cfg, t, dir, skb, explicit_only, has_ct);
+	int act = ret & 0xff;
+	__u32 hit = (__u32)ret >> 8;
+
+	if (hit > 0) {
+		hit -= 1;
+		if (act == ACT_LIMIT) {
+			struct filter_rule *r = bpf_map_lookup_elem(&filter_map, &hit);
+
+			if (r && limit_allow(0, hit, r->limit_interval_ns, r->limit_burst))
+				act = ACT_ALLOW;
+		}
+		rule_stat_inc(hit, skb->len);
+		if (act == ACT_DENY || act == ACT_REJECT || act == ACT_LIMIT)
+			emit_event4(skb, hit, act, dir, t);
+	}
+	if (act == ACT_DENY) {
 		stat_inc(ST_DROP);
+		return 1;
+	}
+	if (act == ACT_REJECT) {
+		stat_inc(ST_REJECT);
+		return 1;
+	}
+	if (act == ACT_LIMIT) {
+		stat_inc(ST_LIMIT);
 		return 1;
 	}
 	return 0;
@@ -1321,6 +1586,9 @@ static __always_inline int craba_egress(struct __sk_buff *skb, __u32 family)
 
 	fill_key(&key, &t);
 	found = rc == -3 ? NULL : bpf_map_lookup_elem(&ct_map, &key);
+	{
+		int has_ct = found && found->gen == cfg->gen;
+
 	/* honk applies routing (block / direct(mark:)) on every packet so
 	 * skb->mark is visible to ip rule fwmark and intercept is not
 	 * skipped after conntrack. Host-originated traffic only matches
@@ -1330,7 +1598,7 @@ static __always_inline int craba_egress(struct __sk_buff *skb, __u32 family)
 	{
 		int forwarded = is_forwarded(skb, &t);
 
-		if (filter_drop(skb, cfg, &t, DIR_EGRESS, !forwarded))
+		if (filter_drop(skb, cfg, &t, DIR_EGRESS, !forwarded, has_ct))
 			return TC_ACT_SHOT;
 		if (rc == -3) {
 			stat_inc(ST_FRAG);
@@ -1359,6 +1627,7 @@ static __always_inline int craba_egress(struct __sk_buff *skb, __u32 family)
 		}
 		if (!forwarded)
 			return TC_ACT_OK;
+	}
 	}
 
 	if (t.proto == CRABA_ICMP && t.icmp_type != 8) {
@@ -1460,13 +1729,16 @@ static __always_inline int craba_ingress(struct __sk_buff *skb, __u32 family)
 
 	fill_key(&key, &t);
 	found = rc == -3 ? NULL : bpf_map_lookup_elem(&ct_map, &key);
+	{
+		int has_ct = found && found->gen == cfg->gen;
+
 	/* dest==ext_ip (SSH, DNAT, reverse SNAT) only matches explicit
 	 * rules so default ingress deny still leaves host services up.
 	 * Fragment-cache misses share that check, then pass: ingress
 	 * cannot DNAT without ports, and the host still needs its own
 	 * fragments. */
 	if (filter_drop(skb, cfg, &t, DIR_INGRESS,
-			is_local_dest(skb, &t, cfg->ext_ip) || t.dst == cfg->ext_ip))
+			is_local_dest(skb, &t, cfg->ext_ip) || t.dst == cfg->ext_ip, has_ct))
 		return TC_ACT_SHOT;
 	if (rc == -3) {
 		stat_inc(ST_FRAG);
@@ -1604,6 +1876,7 @@ static __always_inline int craba_ingress(struct __sk_buff *skb, __u32 family)
 	if (is_local_dest(skb, &t, cfg->ext_ip))
 		return TC_ACT_OK;
 	return TC_ACT_OK;
+	}
 }
 
 static __always_inline int ip6_nonzero(const __u32 *ip)
@@ -2241,6 +2514,7 @@ static __always_inline int dispatch4(struct __sk_buff *skb, __u32 family, int eg
 		return TC_ACT_OK;
 	if ((ver >> 4) == 6)
 		return TC_ACT_UNSPEC;
+	hook_stat_inc(egress, skb->len);
 	return egress ? craba_egress(skb, family) : craba_ingress(skb, family);
 }
 
@@ -2253,6 +2527,7 @@ static __always_inline int dispatch6(struct __sk_buff *skb, __u32 family, int eg
 		return TC_ACT_OK;
 	if ((ver >> 4) != 6)
 		return TC_ACT_UNSPEC;
+	hook_stat_inc(egress, skb->len);
 	return craba6(skb, family, egress);
 }
 

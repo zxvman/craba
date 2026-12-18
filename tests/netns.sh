@@ -30,7 +30,9 @@ cleanup() {
     kill_tree "${TUN_PID:-}"
     kill_tree "${HOSTHTTP_PID:-}"
     kill_tree "${MARK_PID:-}"
-    rm -f /tmp/craba-mark
+    kill_tree "${LIMIT_PID:-}"
+    kill_tree "${REJECT_PID:-}"
+    rm -f /tmp/craba-mark /tmp/craba-limit /tmp/craba-reject
     ip netns exec krt iptables -t mangle -D PREROUTING -i r-lan -p udp --dport 9999 -j MARK --set-mark 0x200 2>/dev/null
     if [[ "$status" -ne 0 && -f "${WORKDIR:-}/tun.err" ]]; then
         echo "---- tun.err ----"
@@ -1255,6 +1257,93 @@ echo "udp-mark $got"
 test "$got" = "plain"
 rm -f /tmp/craba-mark
 kill_tree "${MARK_PID:-}" || true
+
+echo "filter reject and limit"
+cat > "$DIR/r-wan.toml.tmp" <<'TOML'
+version = 1
+
+[rules.5]
+tag = "masq"
+oif = "r-wan"
+saddr = "10.1.0.0/24"
+action = { type = "snat", mode = "masquerade" }
+
+[rules.10]
+action = "reject"
+tag = "reject-9998"
+oif = "r-wan"
+proto = "udp"
+dport = [9998]
+
+[rules.20]
+action = { type = "limit", rate = "1/minute", burst = 2 }
+tag = "limit-9997"
+oif = "r-wan"
+proto = "udp"
+dport = [9997]
+TOML
+mv "$DIR/r-wan.toml.tmp" "$DIR/r-wan.toml"
+sleep 0.8
+ns kwan python3 -u - <<'PY' >"$WORKDIR/limit.log" 2>&1 &
+import socket
+s = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+s.bind(("10.2.0.2", 9997))
+s.settimeout(1.5)
+n = 0
+try:
+    while True:
+        data, addr = s.recvfrom(64)
+        if data.startswith(b"p"):
+            n += 1
+except Exception:
+    pass
+open("/tmp/craba-limit", "w").write(str(n))
+PY
+LIMIT_PID=$!
+ns kwan python3 -u - <<'PY' >"$WORKDIR/reject.log" 2>&1 &
+import socket
+s = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+s.bind(("10.2.0.2", 9998))
+s.settimeout(1.5)
+try:
+    s.recvfrom(64)
+    open("/tmp/craba-reject", "w").write("got")
+except Exception:
+    open("/tmp/craba-reject", "w").write("none")
+PY
+REJECT_PID=$!
+sleep 0.3
+ns klan python3 - <<'PY'
+import socket
+s = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+for i in range(4):
+    s.sendto(b"p%d" % i, ("10.2.0.2", 9997))
+s.sendto(b"r", ("10.2.0.2", 9998))
+PY
+wait "$LIMIT_PID" || true
+wait "$REJECT_PID" || true
+test "$(cat /tmp/craba-reject 2>/dev/null)" = "none"
+echo "limit-got $(cat /tmp/craba-limit 2>/dev/null)"
+test "$(cat /tmp/craba-limit 2>/dev/null)" = "2"
+sleep 0.5
+python3 - <<PY
+import socket, json
+s = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+s.connect("$DIR/craba.sock")
+s.sendall(b"STATS JSON\n")
+data = json.loads(s.recv(65536).decode())
+wan = [x for x in data["ifaces"] if x["name"] == "r-wan"][0]
+assert wan["reject"] >= 1, wan
+assert wan["limit"] >= 2, wan
+by_tag = {r["tag"]: r for r in wan["rules"]}
+assert by_tag["reject-9998"]["rule"] == 10, by_tag
+assert by_tag["limit-9997"]["rule"] == 20, by_tag
+assert by_tag["reject-9998"]["hits"] >= 1, by_tag
+assert by_tag["limit-9997"]["hits"] >= 4, by_tag
+PY
+rm -f /tmp/craba-limit /tmp/craba-reject
+kill_tree "${LIMIT_PID:-}" || true
+kill_tree "${REJECT_PID:-}" || true
 
 echo "detach exit, return path disappears"
 rm -f "$DIR/r-wan.toml"

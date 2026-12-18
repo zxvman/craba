@@ -1,4 +1,4 @@
-use std::collections::HashSet;
+use std::collections::{BTreeMap, HashSet};
 use std::fs;
 use std::net::{Ipv4Addr, Ipv6Addr};
 use std::path::{Path, PathBuf};
@@ -113,6 +113,7 @@ pub struct Cidr6 {
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct CompiledFilter {
+    pub id: u32,
     pub from: u32,
     pub from_mask: u32,
     pub to: u32,
@@ -128,10 +129,16 @@ pub struct CompiledFilter {
     pub match_mask: u32,
     pub set_mark: u32,
     pub set_mask: u32,
+    pub limit_interval_ns: u64,
+    pub limit_burst: u32,
+    pub tag: String,
+    pub iif_ifindex: u32,
+    pub ct_mask: u32,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct CompiledFilter6 {
+    pub id: u32,
     pub from: [u32; 4],
     pub from_mask: [u32; 4],
     pub to: [u32; 4],
@@ -147,6 +154,11 @@ pub struct CompiledFilter6 {
     pub match_mask: u32,
     pub set_mark: u32,
     pub set_mask: u32,
+    pub limit_interval_ns: u64,
+    pub limit_burst: u32,
+    pub tag: String,
+    pub iif_ifindex: u32,
+    pub ct_mask: u32,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -156,6 +168,13 @@ pub struct PortMap6 {
     pub internal_ip: Ipv6Addr,
     pub internal_port: u16,
     pub allow_from: Vec<Cidr6>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RuleMeta {
+    pub id: u32,
+    pub tag: String,
+    pub action: String,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -181,11 +200,33 @@ pub struct IfaceSpec {
     pub policy_ingress_deny: bool,
     pub filters: Vec<CompiledFilter>,
     pub filters6: Vec<CompiledFilter6>,
+    pub rule_meta: Vec<RuleMeta>,
     pub rules: Vec<FromRule>,
     pub routes: Vec<OwnedRoute>,
     pub tcp_sec: u32,
     pub udp_sec: u32,
     pub syn_sec: u32,
+}
+
+fn de_indexed_rules<'de, D>(
+    deserializer: D,
+) -> std::result::Result<BTreeMap<u32, FilterRule>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    let raw = BTreeMap::<String, FilterRule>::deserialize(deserializer)?;
+    let mut out = BTreeMap::new();
+    for (key, rule) in raw {
+        let id: u32 = key
+            .parse()
+            .map_err(|_| serde::de::Error::custom(format!("rule index {key:?} is not a u32")))?;
+        if out.insert(id, rule).is_some() {
+            return Err(serde::de::Error::custom(format!(
+                "duplicate rule index {id}"
+            )));
+        }
+    }
+    Ok(out)
 }
 
 #[derive(Debug, Deserialize)]
@@ -211,8 +252,10 @@ struct IfaceConfig {
     policy: PolicyConfig,
     #[serde(default, rename = "filter")]
     filters: Vec<FilterRule>,
+    #[serde(default, rename = "rules", deserialize_with = "de_indexed_rules")]
+    filter_rules: BTreeMap<u32, FilterRule>,
     #[serde(default, rename = "rule")]
-    rules: Vec<FromRuleFile>,
+    from_rules: Vec<FromRuleFile>,
     #[serde(default, rename = "route")]
     routes: Vec<RouteFile>,
 }
@@ -234,7 +277,8 @@ impl Default for IfaceConfig {
             maps6: Vec::new(),
             policy: PolicyConfig::default(),
             filters: Vec::new(),
-            rules: Vec::new(),
+            filter_rules: BTreeMap::new(),
+            from_rules: Vec::new(),
             routes: Vec::new(),
         }
     }
@@ -391,9 +435,61 @@ enum Action {
 #[derive(Debug, Clone, Copy, Deserialize, PartialEq, Eq)]
 #[serde(rename_all = "lowercase")]
 enum FilterAction {
+    #[serde(alias = "accept")]
     Allow,
+    #[serde(alias = "drop")]
     Deny,
+    Reject,
+    Limit,
     Mark,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(untagged)]
+enum FilterActionSpec {
+    Simple(FilterAction),
+    Table(ActionTable),
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct ActionTable {
+    #[serde(rename = "type")]
+    kind: FilterAction,
+    #[serde(default)]
+    rate: Option<String>,
+    #[serde(default)]
+    burst: Option<u32>,
+}
+
+struct ResolvedAction {
+    kind: FilterAction,
+    rate: Option<String>,
+    burst: Option<u32>,
+}
+
+impl FilterActionSpec {
+    fn resolve(&self, rule: &FilterRule) -> Result<ResolvedAction> {
+        let (kind, table_rate, table_burst) = match self {
+            FilterActionSpec::Simple(kind) => (*kind, None, None),
+            FilterActionSpec::Table(table) => (table.kind, table.rate.clone(), table.burst),
+        };
+        let rate = match (table_rate, rule.rate.clone()) {
+            (Some(a), Some(b)) if a != b => {
+                bail!("rate given both in action table and on the rule")
+            }
+            (Some(a), _) | (None, Some(a)) => Some(a),
+            (None, None) => None,
+        };
+        let burst = match (table_burst, rule.burst) {
+            (Some(a), Some(b)) if a != b => {
+                bail!("burst given both in action table and on the rule")
+            }
+            (Some(a), _) | (None, Some(a)) => Some(a),
+            (None, None) => None,
+        };
+        Ok(ResolvedAction { kind, rate, burst })
+    }
 }
 
 #[derive(Debug, Clone, Copy, Deserialize, PartialEq, Eq)]
@@ -403,7 +499,7 @@ enum Direction {
     Ingress,
 }
 
-#[derive(Debug, Deserialize)]
+#[derive(Debug, Clone, Deserialize)]
 #[serde(untagged)]
 enum IntOrStr {
     Int(u64),
@@ -413,8 +509,12 @@ enum IntOrStr {
 #[derive(Debug, Deserialize)]
 #[serde(deny_unknown_fields)]
 struct FilterRule {
-    action: FilterAction,
+    action: FilterActionSpec,
     dir: Direction,
+    #[serde(default)]
+    index: Option<u32>,
+    #[serde(default)]
+    tag: Option<String>,
     #[serde(default = "any_cidr")]
     from: String,
     #[serde(default = "any_cidr")]
@@ -430,6 +530,10 @@ struct FilterRule {
     set_mark: Option<IntOrStr>,
     #[serde(default)]
     set_mask: Option<IntOrStr>,
+    #[serde(default)]
+    rate: Option<String>,
+    #[serde(default)]
+    burst: Option<u32>,
 }
 
 fn any_cidr() -> String {
@@ -470,6 +574,771 @@ struct BookFile {
     ifaces: Vec<toml::Value>,
 }
 
+fn ifindex_of(name: &str) -> u32 {
+    let Ok(c) = std::ffi::CString::new(name) else {
+        return 0;
+    };
+    unsafe { libc::if_nametoindex(c.as_ptr()) }
+}
+
+fn default_iface_name() -> Option<String> {
+    let text = fs::read_to_string("/proc/net/route").ok()?;
+    for line in text.lines().skip(1) {
+        let cols: Vec<&str> = line.split_whitespace().collect();
+        if cols.len() >= 8 && cols[1] == "00000000" && cols[7] == "00000000" {
+            return Some(cols[0].to_string());
+        }
+    }
+    None
+}
+
+fn is_rules_text(text: &str) -> bool {
+    toml::from_str::<toml::Value>(text)
+        .ok()
+        .and_then(|v| v.as_table().map(|t| t.contains_key("rules")))
+        .unwrap_or(false)
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(untagged)]
+enum PortItem {
+    Int(u64),
+    Str(String),
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(untagged)]
+enum PortSpec {
+    One(PortItem),
+    Many(Vec<PortItem>),
+}
+
+impl PortSpec {
+    fn to_strings(&self) -> Result<Vec<String>> {
+        let items: Vec<&PortItem> = match self {
+            PortSpec::One(item) => vec![item],
+            PortSpec::Many(items) => items.iter().collect(),
+        };
+        let mut out = Vec::new();
+        for item in items {
+            match item {
+                PortItem::Int(n) => {
+                    if *n == 0 || *n > 65535 {
+                        bail!("port {n} is out of range");
+                    }
+                    out.push(n.to_string());
+                }
+                PortItem::Str(s) => {
+                    parse_port_range(s)?;
+                    out.push(s.clone());
+                }
+            }
+        }
+        Ok(out)
+    }
+
+    fn ranges(&self) -> Result<Vec<(u16, u16)>> {
+        let mut out = Vec::new();
+        for s in self.to_strings()? {
+            out.push(parse_port_range(&s)?);
+        }
+        Ok(out)
+    }
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(untagged)]
+enum RuleActionSpec {
+    Simple(String),
+    Table(RuleActionTable),
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct RuleActionTable {
+    #[serde(rename = "type")]
+    kind: String,
+    #[serde(default)]
+    to: Option<String>,
+    #[serde(default)]
+    mode: Option<String>,
+    #[serde(default)]
+    rate: Option<String>,
+    #[serde(default)]
+    burst: Option<u32>,
+    #[serde(default)]
+    fwmark: Option<IntOrStr>,
+    #[serde(default)]
+    mark: Option<IntOrStr>,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct RuleConfig {
+    #[serde(default)]
+    tag: Option<String>,
+    #[serde(default)]
+    iif: Option<String>,
+    #[serde(default)]
+    oif: Option<String>,
+    #[serde(default)]
+    saddr: Option<String>,
+    #[serde(default)]
+    daddr: Option<String>,
+    #[serde(default)]
+    proto: Option<String>,
+    #[serde(default)]
+    sport: Option<PortSpec>,
+    #[serde(default)]
+    dport: Option<PortSpec>,
+    #[serde(default)]
+    ct_state: Option<Vec<String>>,
+    action: RuleActionSpec,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct RulesFile {
+    #[serde(default = "default_version")]
+    version: u32,
+    #[serde(default, deserialize_with = "de_rule_map")]
+    rules: BTreeMap<u32, RuleConfig>,
+}
+
+fn de_rule_map<'de, D>(deserializer: D) -> std::result::Result<BTreeMap<u32, RuleConfig>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    let raw = BTreeMap::<String, RuleConfig>::deserialize(deserializer)?;
+    let mut out = BTreeMap::new();
+    for (key, rule) in raw {
+        let id: u32 = key
+            .parse()
+            .map_err(|_| serde::de::Error::custom(format!("rule index {key:?} is not a u32")))?;
+        if out.insert(id, rule).is_some() {
+            return Err(serde::de::Error::custom(format!(
+                "duplicate rule index {id}"
+            )));
+        }
+    }
+    Ok(out)
+}
+
+#[derive(Clone)]
+enum NewAction {
+    Accept,
+    Drop,
+    Reject,
+    Limit {
+        rate: String,
+        burst: u32,
+    },
+    Mark {
+        fwmark: u32,
+    },
+    Dnat {
+        ip_v4: Option<Ipv4Addr>,
+        ip_v6: Option<Ipv6Addr>,
+        port: u16,
+    },
+    Snat {
+        to: Option<Ipv4Addr>,
+        masquerade: bool,
+    },
+    Redirect {
+        to: String,
+    },
+}
+
+fn parse_new_action(rule: &RuleConfig) -> Result<NewAction> {
+    let (kind, to, mode, rate, burst, fwmark, mark) = match &rule.action {
+        RuleActionSpec::Simple(name) => (name.as_str(), None, None, None, None, None, None),
+        RuleActionSpec::Table(t) => (
+            t.kind.as_str(),
+            t.to.clone(),
+            t.mode.clone(),
+            t.rate.clone(),
+            t.burst,
+            t.fwmark.clone(),
+            t.mark.clone(),
+        ),
+    };
+    match kind {
+        "accept" | "allow" => Ok(NewAction::Accept),
+        "drop" | "deny" => Ok(NewAction::Drop),
+        "reject" => Ok(NewAction::Reject),
+        "limit" => {
+            let rate = rate.context("action = { type = \"limit\" } needs rate")?;
+            parse_rate(&rate)?;
+            let burst = burst.unwrap_or(5);
+            if burst == 0 || burst > 100_000 {
+                bail!("limit burst must be 1-100000");
+            }
+            Ok(NewAction::Limit { rate, burst })
+        }
+        "mark" => {
+            let value = fwmark.clone().or(mark.clone());
+            let Some(value) = value else {
+                bail!("action = {{ type = \"mark\" }} needs fwmark");
+            };
+            let fwmark = parse_u32_opt(&Some(value), "fwmark")?.unwrap_or(0);
+            Ok(NewAction::Mark { fwmark })
+        }
+        "dnat" => {
+            let to = to.context("action = { type = \"dnat\" } needs to = \"ip:port\"")?;
+            let (addr, ports) = to.rsplit_once(':').context("dnat to wants ip:port")?;
+            let port = parse_port(ports).context("dnat to port")?;
+            if let Ok(ip) = addr.parse::<Ipv4Addr>() {
+                return Ok(NewAction::Dnat {
+                    ip_v4: Some(ip),
+                    ip_v6: None,
+                    port,
+                });
+            }
+            if let Ok(ip) = addr.parse::<Ipv6Addr>() {
+                return Ok(NewAction::Dnat {
+                    ip_v4: None,
+                    ip_v6: Some(ip),
+                    port,
+                });
+            }
+            bail!("dnat to {addr} is not an IP address");
+        }
+        "snat" => {
+            if let Some(to) = to.as_deref() {
+                let ip: Ipv4Addr = to.parse().context("snat to")?;
+                return Ok(NewAction::Snat {
+                    to: Some(ip),
+                    masquerade: false,
+                });
+            }
+            if mode.as_deref() == Some("masquerade") || mode.is_none() {
+                return Ok(NewAction::Snat {
+                    to: None,
+                    masquerade: true,
+                });
+            }
+            bail!("snat mode {:?} is not masquerade", mode.unwrap_or_default());
+        }
+        "masquerade" => Ok(NewAction::Snat {
+            to: None,
+            masquerade: true,
+        }),
+        "redirect" => {
+            let to = to.context("action = { type = \"redirect\" } needs to = \"iface\"")?;
+            Ok(NewAction::Redirect { to })
+        }
+        other => bail!(
+            "action {other:?} is not supported (supported: accept, drop, reject, limit, mark, snat/masquerade, dnat, redirect)"
+        ),
+    }
+}
+
+fn ct_state_mask(states: &Option<Vec<String>>) -> Result<u32> {
+    let Some(states) = states else {
+        return Ok(0);
+    };
+    let mut mask = 0u32;
+    for state in states {
+        let bit = match state.to_ascii_lowercase().as_str() {
+            "new" => 1,
+            "established" => 2,
+            "related" => 4,
+            "invalid" => 8,
+            other => bail!("unknown ct_state {other:?}"),
+        };
+        mask |= bit;
+    }
+    Ok(mask)
+}
+
+fn new_filter_from_rule(
+    rule: &RuleConfig,
+    action: FilterActionSpec,
+    set_mark: Option<IntOrStr>,
+    rate: Option<String>,
+    burst: Option<u32>,
+    v6: bool,
+) -> Result<FilterRule> {
+    let any = if v6 { "::/0" } else { "0.0.0.0/0" };
+    let proto = match rule.proto.as_deref().map(|p| p.to_ascii_lowercase()) {
+        None => None,
+        Some(p) if p == "tcp" => Some(FilterProto::Tcp),
+        Some(p) if p == "udp" => Some(FilterProto::Udp),
+        Some(p) if p == "icmp" || p == "icmp6" || p == "icmpv6" => Some(FilterProto::Icmp),
+        Some(other) => bail!("unknown proto {other:?}"),
+    };
+    Ok(FilterRule {
+        action,
+        dir: Direction::Egress,
+        index: None,
+        tag: rule.tag.clone(),
+        from: rule.saddr.clone().unwrap_or_else(|| any.to_string()),
+        to: rule.daddr.clone().unwrap_or_else(|| any.to_string()),
+        proto,
+        sport: rule.sport.as_ref().map(|p| p.to_strings()).transpose()?,
+        dport: rule.dport.as_ref().map(|p| p.to_strings()).transpose()?,
+        mark: None,
+        mark_mask: None,
+        set_mark,
+        set_mask: None,
+        rate,
+        burst,
+    })
+}
+
+fn compile_new_rules(text: &str, default_iface: Option<&str>) -> Result<Vec<IfaceSpec>> {
+    let file: RulesFile = if text.trim().is_empty() {
+        RulesFile {
+            version: 1,
+            rules: BTreeMap::new(),
+        }
+    } else {
+        toml::from_str(text).context("parse rules")?
+    };
+    if file.version != 1 {
+        bail!("version {} is not 1", file.version);
+    }
+    if file.rules.is_empty() {
+        return Ok(Vec::new());
+    }
+    // Validate names and collect hookpoint directions.
+    let mut dirs: BTreeMap<String, u8> = BTreeMap::new();
+    for rule in file.rules.values() {
+        let is_snat = matches!(parse_new_action(rule)?, NewAction::Snat { .. });
+        if let Some(iif) = &rule.iif {
+            check_iface_name(iif)?;
+            // For SNAT with an explicit oif, iif is an ingress interface match
+            // (masq_ifaces), not a separate filter hookpoint.
+            if !(is_snat && rule.oif.is_some()) {
+                *dirs.entry(iif.clone()).or_default() |= 1;
+            }
+        }
+        if let Some(oif) = &rule.oif {
+            check_iface_name(oif)?;
+            *dirs.entry(oif.clone()).or_default() |= 2;
+        }
+    }
+    if dirs.is_empty() {
+        let name = default_iface.context("no hookpoint: add iif/oif to a rule")?;
+        check_iface_name(name)?;
+        dirs.insert(name.to_string(), 2);
+    }
+    let mut specs: BTreeMap<String, IfaceSpec> = BTreeMap::new();
+    for name in dirs.keys() {
+        specs.insert(name.clone(), empty_spec(name));
+    }
+    let mut masq_all4: BTreeMap<String, bool> = BTreeMap::new();
+    let mut masq_all6: BTreeMap<String, bool> = BTreeMap::new();
+
+    for (id, rule) in &file.rules {
+        let action = parse_new_action(rule)?;
+        let ct_mask = ct_state_mask(&rule.ct_state)?;
+        let v6 = rule
+            .saddr
+            .as_deref()
+            .map(|s| s.contains(':'))
+            .or_else(|| rule.daddr.as_deref().map(|s| s.contains(':')))
+            .unwrap_or(false);
+        let mut targets: Vec<(String, u8)> = Vec::new();
+        match (&rule.iif, &rule.oif) {
+            (Some(iif), Some(oif)) => {
+                targets.push((iif.clone(), 2));
+                targets.push((oif.clone(), 1));
+            }
+            (Some(iif), None) => targets.push((iif.clone(), 2)),
+            (None, Some(oif)) => targets.push((oif.clone(), 1)),
+            (None, None) => {
+                for (name, bits) in &dirs {
+                    if bits & 1 != 0 {
+                        targets.push((name.clone(), 2));
+                    }
+                    if bits & 2 != 0 {
+                        targets.push((name.clone(), 1));
+                    }
+                }
+            }
+        }
+        match &action {
+            NewAction::Accept | NewAction::Drop | NewAction::Reject => {
+                let kind = match action {
+                    NewAction::Accept => FilterAction::Allow,
+                    NewAction::Drop => FilterAction::Deny,
+                    NewAction::Reject => FilterAction::Reject,
+                    _ => unreachable!(),
+                };
+                for (name, dir_byte) in &targets {
+                    let mut filter = new_filter_from_rule(
+                        rule,
+                        FilterActionSpec::Simple(kind),
+                        None,
+                        None,
+                        None,
+                        v6,
+                    )?;
+                    filter.dir = if *dir_byte == 1 {
+                        Direction::Egress
+                    } else {
+                        Direction::Ingress
+                    };
+                    let spec = specs.get_mut(name).unwrap();
+                    push_rule_filter(spec, *id, &filter, rule.iif.as_deref(), *dir_byte, ct_mask)?;
+                    push_rule_meta(
+                        spec,
+                        *id,
+                        &rule.tag,
+                        match action {
+                            NewAction::Accept => "accept",
+                            NewAction::Drop => "drop",
+                            NewAction::Reject => "reject",
+                            _ => "allow",
+                        },
+                    );
+                }
+            }
+            NewAction::Limit { rate, burst } => {
+                for (name, dir_byte) in &targets {
+                    let mut filter = new_filter_from_rule(
+                        rule,
+                        FilterActionSpec::Table(ActionTable {
+                            kind: FilterAction::Limit,
+                            rate: Some(rate.clone()),
+                            burst: Some(*burst),
+                        }),
+                        None,
+                        None,
+                        None,
+                        v6,
+                    )?;
+                    filter.dir = if *dir_byte == 1 {
+                        Direction::Egress
+                    } else {
+                        Direction::Ingress
+                    };
+                    let spec = specs.get_mut(name).unwrap();
+                    push_rule_filter(spec, *id, &filter, rule.iif.as_deref(), *dir_byte, ct_mask)?;
+                    push_rule_meta(spec, *id, &rule.tag, "limit");
+                }
+            }
+            NewAction::Mark { fwmark } => {
+                for (name, dir_byte) in &targets {
+                    let mut filter = new_filter_from_rule(
+                        rule,
+                        FilterActionSpec::Simple(FilterAction::Mark),
+                        Some(IntOrStr::Int(*fwmark as u64)),
+                        None,
+                        None,
+                        v6,
+                    )?;
+                    filter.dir = if *dir_byte == 1 {
+                        Direction::Egress
+                    } else {
+                        Direction::Ingress
+                    };
+                    let spec = specs.get_mut(name).unwrap();
+                    push_rule_filter(spec, *id, &filter, rule.iif.as_deref(), *dir_byte, ct_mask)?;
+                    push_rule_meta(spec, *id, &rule.tag, "mark");
+                }
+            }
+            NewAction::Dnat { ip_v4, ip_v6, port } => {
+                if rule.sport.is_some() || rule.ct_state.is_some() {
+                    bail!("dnat rule {id} supports only iif/oif/saddr/daddr/proto/dport");
+                }
+                let proto = match rule.proto.as_deref().map(|p| p.to_ascii_lowercase()) {
+                    Some(p) if p == "tcp" => 6u8,
+                    Some(p) if p == "udp" => 17u8,
+                    _ => bail!("dnat rule {id} needs proto = \"tcp\" or \"udp\""),
+                };
+                let dports = rule.dport.as_ref().context("dnat needs dport")?.ranges()?;
+                let owner_names: Vec<String> =
+                    if let Some(n) = rule.iif.as_ref().or(rule.oif.as_ref()) {
+                        vec![n.clone()]
+                    } else {
+                        specs.keys().cloned().collect()
+                    };
+                let mut allow_from4 = Vec::new();
+                let mut allow_from6 = Vec::new();
+                if let Some(s) = &rule.saddr {
+                    if s.contains(':') {
+                        allow_from6.push(compile_cidr6(s)?);
+                    } else {
+                        allow_from4.push(compile_cidr4(s)?);
+                    }
+                }
+                for name in owner_names {
+                    let spec = specs.get_mut(&name).unwrap();
+                    for (start, end) in &dports {
+                        let len = u32::from(end - start) + 1;
+                        for offset in 0..len as u16 {
+                            let ext_port = start + offset;
+                            let internal_port = port
+                                .checked_add(offset)
+                                .context("dnat port range overflow")?;
+                            if let Some(ip) = ip_v4 {
+                                if spec
+                                    .maps
+                                    .iter()
+                                    .any(|m| m.proto == proto && m.ext_port == ext_port)
+                                {
+                                    bail!("duplicate dnat {name} {proto}/{ext_port}");
+                                }
+                                spec.maps.push(PortMap {
+                                    proto,
+                                    ext_port,
+                                    internal_ip: *ip,
+                                    internal_port,
+                                    allow_from: allow_from4.clone(),
+                                });
+                            } else if let Some(ip) = ip_v6 {
+                                if spec
+                                    .maps6
+                                    .iter()
+                                    .any(|m| m.proto == proto && m.ext_port == ext_port)
+                                {
+                                    bail!("duplicate dnat6 {name} {proto}/{ext_port}");
+                                }
+                                spec.maps6.push(PortMap6 {
+                                    proto,
+                                    ext_port,
+                                    internal_ip: *ip,
+                                    internal_port,
+                                    allow_from: allow_from6.clone(),
+                                });
+                            }
+                        }
+                    }
+                    if spec.maps.len() > DNAT_MAX || spec.maps6.len() > DNAT_MAX {
+                        bail!("more than {DNAT_MAX} port maps");
+                    }
+                    let mut filter = new_filter_from_rule(
+                        rule,
+                        FilterActionSpec::Simple(FilterAction::Allow),
+                        None,
+                        None,
+                        None,
+                        ip_v6.is_some(),
+                    )?;
+                    filter.dir = Direction::Ingress;
+                    push_rule_filter(spec, *id, &filter, None, 2, ct_mask)?;
+                    push_rule_meta(spec, *id, &rule.tag, "dnat");
+                }
+            }
+            NewAction::Snat { to, masquerade } => {
+                if rule.proto.is_some()
+                    || rule.sport.is_some()
+                    || rule.dport.is_some()
+                    || rule.daddr.is_some()
+                    || rule.ct_state.is_some()
+                {
+                    bail!("snat rule {id} supports only oif/iif/saddr");
+                }
+                let mut owners: Vec<String> = Vec::new();
+                if let Some(n) = rule.oif.as_ref().or(rule.iif.as_ref()) {
+                    owners.push(n.clone());
+                } else {
+                    owners.extend(specs.keys().cloned());
+                }
+                let v4_cidrs = if let Some(s) = &rule.saddr {
+                    if s.contains(':') {
+                        Vec::new()
+                    } else {
+                        vec![compile_cidr4(s)?]
+                    }
+                } else {
+                    Vec::new()
+                };
+                let v6_cidrs = if let Some(s) = &rule.saddr {
+                    if s.contains(':') {
+                        vec![compile_cidr6(s)?]
+                    } else {
+                        Vec::new()
+                    }
+                } else {
+                    Vec::new()
+                };
+                let has_v4 = rule
+                    .saddr
+                    .as_deref()
+                    .map(|s| !s.contains(':'))
+                    .unwrap_or(true);
+                let has_v6 = rule
+                    .saddr
+                    .as_deref()
+                    .map(|s| s.contains(':'))
+                    .unwrap_or(true);
+                for name in owners {
+                    let spec = specs.get_mut(&name).unwrap();
+                    push_rule_meta(
+                        spec,
+                        *id,
+                        &rule.tag,
+                        if to.is_some() { "snat" } else { "masquerade" },
+                    );
+                    if let Some(iif) = &rule.iif {
+                        if iif != &name && !spec.masq_ifaces.contains(iif) {
+                            spec.masq_ifaces.push(iif.clone());
+                        }
+                    }
+                    if let Some(ip) = *to {
+                        if let AddrMode::Fixed(old) = spec.addr {
+                            if old != ip {
+                                bail!("conflicting snat addresses on {name}");
+                            }
+                        }
+                        spec.addr = AddrMode::Fixed(ip);
+                        spec.masquerade = true;
+                    } else if *masquerade {
+                        if has_v4 {
+                            spec.masquerade = true;
+                            if rule.saddr.is_none() {
+                                *masq_all4.entry(name.clone()).or_default() = true;
+                            } else {
+                                spec.masq_from.extend(v4_cidrs.clone());
+                            }
+                        }
+                        if has_v6 {
+                            spec.masquerade6 = true;
+                            if rule.saddr.is_none() {
+                                *masq_all6.entry(name.clone()).or_default() = true;
+                            } else {
+                                spec.masq_from6.extend(v6_cidrs.clone());
+                            }
+                        }
+                    }
+                }
+            }
+            NewAction::Redirect { to } => {
+                if rule.saddr.is_some()
+                    || rule.daddr.is_some()
+                    || rule.proto.is_some()
+                    || rule.sport.is_some()
+                    || rule.dport.is_some()
+                    || rule.ct_state.is_some()
+                {
+                    bail!("redirect rule {id} supports only iif/oif");
+                }
+                check_iface_name(to)?;
+                if !specs.contains_key(to) {
+                    specs.insert(to.clone(), empty_spec(to));
+                }
+                let sources: Vec<String> = if let Some(n) = &rule.iif {
+                    vec![n.clone()]
+                } else {
+                    specs.keys().filter(|n| *n != to).cloned().collect()
+                };
+                for src in sources {
+                    if src == *to {
+                        bail!("redirect source and target are both {to}");
+                    }
+                    if let Some(src_spec) = specs.get_mut(&src) {
+                        push_rule_meta(src_spec, *id, &rule.tag, "redirect");
+                    }
+                    let target = specs.get_mut(to).unwrap();
+                    if !target.steer_from.contains(&src) {
+                        target.steer_from.push(src);
+                    }
+                }
+            }
+        }
+    }
+    for (name, spec) in specs.iter_mut() {
+        if masq_all4.get(name).copied().unwrap_or(false) {
+            spec.masq_from.clear();
+        }
+        if masq_all6.get(name).copied().unwrap_or(false) {
+            spec.masq_from6.clear();
+        }
+        if spec.masq_ifaces.len() > MASQ_IFACE_MAX {
+            bail!("more than {MASQ_IFACE_MAX} nat.ifaces");
+        }
+    }
+    Ok(specs.into_values().collect())
+}
+
+fn push_rule_meta(spec: &mut IfaceSpec, id: u32, tag: &Option<String>, action: &str) {
+    if spec.rule_meta.iter().any(|m| m.id == id) {
+        return;
+    }
+    spec.rule_meta.push(RuleMeta {
+        id,
+        tag: tag.clone().unwrap_or_default(),
+        action: action.to_string(),
+    });
+}
+
+fn push_rule_filter(
+    spec: &mut IfaceSpec,
+    id: u32,
+    filter: &FilterRule,
+    iif_name: Option<&str>,
+    dir_byte: u8,
+    ct_mask: u32,
+) -> Result<()> {
+    let iif_ifindex = if dir_byte == 1 {
+        iif_name.map(ifindex_of).unwrap_or(0)
+    } else {
+        0
+    };
+    let compiled = compile_filter(filter, id)?;
+    match compiled {
+        FilterCompiled::V4(rules) => {
+            let mut rules = rules;
+            for r in &mut rules {
+                r.iif_ifindex = iif_ifindex;
+                r.ct_mask = ct_mask;
+            }
+            spec.filters.extend(rules);
+            if spec.filters.len() > 64 {
+                bail!("more than 64 filter rules");
+            }
+        }
+        FilterCompiled::V6(rules) => {
+            let mut rules = rules;
+            for r in &mut rules {
+                r.iif_ifindex = iif_ifindex;
+                r.ct_mask = ct_mask;
+            }
+            spec.filters6.extend(rules);
+            if spec.filters6.len() > 16 {
+                bail!("more than 16 IPv6 filter rules");
+            }
+        }
+    }
+    Ok(())
+}
+
+fn empty_spec(name: &str) -> IfaceSpec {
+    IfaceSpec {
+        name: name.to_string(),
+        addr: AddrMode::Auto,
+        l3: L3Mode::Auto,
+        masquerade: false,
+        masquerade6: false,
+        masq_from: Vec::new(),
+        nomask_from: Vec::new(),
+        nomask_to: Vec::new(),
+        masq_from6: Vec::new(),
+        nomask_from6: Vec::new(),
+        nomask_to6: Vec::new(),
+        masq_ifaces: Vec::new(),
+        redirect_from: Vec::new(),
+        steer_from: Vec::new(),
+        steer_via: None,
+        maps: Vec::new(),
+        maps6: Vec::new(),
+        policy_egress_deny: false,
+        policy_ingress_deny: false,
+        filters: Vec::new(),
+        filters6: Vec::new(),
+        rule_meta: Vec::new(),
+        rules: Vec::new(),
+        routes: Vec::new(),
+        tcp_sec: 600,
+        udp_sec: 300,
+        syn_sec: 6,
+    }
+}
+
 pub fn load_dir(dir: &Path) -> Result<Vec<IfaceSpec>> {
     let book = dir.join(BOOK_FILE);
     if book.is_file() {
@@ -491,7 +1360,7 @@ pub fn load_dir(dir: &Path) -> Result<Vec<IfaceSpec>> {
         }
         if let Some(iface) = name.strip_suffix(".toml") {
             match load_toml_file(iface, &path) {
-                Ok(spec) => specs.push(spec),
+                Ok(mut loaded) => specs.extend(loaded.drain(..)),
                 Err(err) => eprintln!("craba: skip {name}: {err:#}"),
             }
             continue;
@@ -511,6 +1380,10 @@ fn load_book(path: &Path) -> Result<Vec<IfaceSpec>> {
 }
 
 pub fn parse_book(text: &str) -> Result<Vec<IfaceSpec>> {
+    if is_rules_text(text) {
+        let default = default_iface_name();
+        return compile_new_rules(text, default.as_deref());
+    }
     let book: BookFile = if text.trim().is_empty() {
         BookFile {
             version: 1,
@@ -608,10 +1481,14 @@ fn warn_old_file(name: &str, dir: &Path) {
     }
 }
 
-fn load_toml_file(iface: &str, path: &Path) -> Result<IfaceSpec> {
-    check_iface_name(iface)?;
+fn load_toml_file(iface: &str, path: &Path) -> Result<Vec<IfaceSpec>> {
     let text = fs::read_to_string(path).with_context(|| format!("read {}", path.display()))?;
-    parse_toml(iface, &text)
+    if is_rules_text(&text) {
+        let default = default_iface_name();
+        return compile_new_rules(&text, default.as_deref());
+    }
+    check_iface_name(iface)?;
+    Ok(vec![parse_toml(iface, &text)?])
 }
 
 pub fn parse_toml(name: &str, text: &str) -> Result<IfaceSpec> {
@@ -649,6 +1526,7 @@ fn compile_config(name: &str, cfg: IfaceConfig) -> Result<IfaceSpec> {
         policy_ingress_deny: matches!(cfg.policy.ingress, Action::Deny),
         filters: Vec::new(),
         filters6: Vec::new(),
+        rule_meta: Vec::new(),
         rules: Vec::new(),
         routes: Vec::new(),
         tcp_sec: if cfg.nat.tcp_sec == 0 {
@@ -713,8 +1591,13 @@ fn compile_config(name: &str, cfg: IfaceConfig) -> Result<IfaceSpec> {
     if let Some(via) = &cfg.steer_via {
         spec.steer_via = Some(via.parse().context("steer_via")?);
     }
-    for filter in &cfg.filters {
-        match compile_filter(filter)? {
+    if !cfg.filter_rules.is_empty() && !cfg.filters.is_empty() {
+        bail!("use [rules.<id>] or [[filter]], not both");
+    }
+    let mut seen_ids = HashSet::new();
+    let mut next_auto = 0u32;
+    let mut push_filter = |filter: &FilterRule, id: u32| -> Result<()> {
+        match compile_filter(filter, id)? {
             FilterCompiled::V4(rules) => {
                 spec.filters.extend(rules);
                 if spec.filters.len() > 64 {
@@ -727,6 +1610,39 @@ fn compile_config(name: &str, cfg: IfaceConfig) -> Result<IfaceSpec> {
                     bail!("more than 16 IPv6 filter rules");
                 }
             }
+        }
+        Ok(())
+    };
+    if !cfg.filter_rules.is_empty() {
+        for (id, filter) in &cfg.filter_rules {
+            if filter.index.is_some() {
+                bail!("rules.{id} must not set index");
+            }
+            if !seen_ids.insert(*id) {
+                bail!("duplicate rule index {id}");
+            }
+            push_filter(filter, *id)?;
+        }
+    } else {
+        for filter in &cfg.filters {
+            let id = match filter.index {
+                Some(id) => id,
+                None => {
+                    while seen_ids.contains(&next_auto) {
+                        next_auto = next_auto.wrapping_add(1);
+                        if next_auto == 0 {
+                            bail!("no free auto rule index");
+                        }
+                    }
+                    let id = next_auto;
+                    next_auto = next_auto.wrapping_add(1);
+                    id
+                }
+            };
+            if !seen_ids.insert(id) {
+                bail!("duplicate rule index {id}");
+            }
+            push_filter(filter, id)?;
         }
     }
     for map in cfg.maps {
@@ -809,7 +1725,7 @@ fn compile_config(name: &str, cfg: IfaceConfig) -> Result<IfaceSpec> {
     if spec.maps6.len() > DNAT_MAX {
         bail!("more than {DNAT_MAX} ipv6 port maps");
     }
-    for rule in cfg.rules {
+    for rule in cfg.from_rules {
         check_pref(rule.pref)?;
         spec.rules.push(FromRule {
             cidr: parse_cidr(&rule.from)?,
@@ -918,7 +1834,7 @@ fn parse_u32_opt(v: &Option<IntOrStr>, field: &str) -> Result<Option<u32>> {
     }
 }
 
-fn compile_mark_fields(filter: &FilterRule) -> Result<(u32, u32, u32, u32)> {
+fn compile_mark_fields(filter: &FilterRule, action: FilterAction) -> Result<(u32, u32, u32, u32)> {
     let match_mark = parse_u32_opt(&filter.mark, "mark")?.unwrap_or(0);
     let match_mask = match parse_u32_opt(&filter.mark_mask, "mark_mask")? {
         Some(mask) => mask,
@@ -927,7 +1843,7 @@ fn compile_mark_fields(filter: &FilterRule) -> Result<(u32, u32, u32, u32)> {
     };
     let set_mark_opt = parse_u32_opt(&filter.set_mark, "set_mark")?;
     let set_mask_opt = parse_u32_opt(&filter.set_mask, "set_mask")?;
-    let (set_mark, set_mask) = match filter.action {
+    let (set_mark, set_mask) = match action {
         FilterAction::Mark => {
             if set_mark_opt.is_none() && set_mask_opt.is_none() {
                 bail!("action = \"mark\" needs set_mark or set_mask");
@@ -939,7 +1855,7 @@ fn compile_mark_fields(filter: &FilterRule) -> Result<(u32, u32, u32, u32)> {
             }
             (set_mark, set_mask)
         }
-        FilterAction::Allow | FilterAction::Deny => {
+        FilterAction::Allow | FilterAction::Deny | FilterAction::Reject | FilterAction::Limit => {
             if set_mark_opt.is_some() || set_mask_opt.is_some() {
                 bail!("set_mark/set_mask only valid with action = \"mark\"");
             }
@@ -949,7 +1865,7 @@ fn compile_mark_fields(filter: &FilterRule) -> Result<(u32, u32, u32, u32)> {
     Ok((match_mark, match_mask, set_mark, set_mask))
 }
 
-fn compile_filter(filter: &FilterRule) -> Result<FilterCompiled> {
+fn compile_filter(filter: &FilterRule, id: u32) -> Result<FilterCompiled> {
     let from6 = cidr_is_v6(&filter.from);
     let to6 = cidr_is_v6(&filter.to);
     if from6 != to6 {
@@ -961,12 +1877,36 @@ fn compile_filter(filter: &FilterRule) -> Result<FilterCompiled> {
         Direction::Egress => 1,
         Direction::Ingress => 2,
     };
-    let action = match filter.action {
+    let resolved = filter.action.resolve(filter)?;
+    let action = match resolved.kind {
         FilterAction::Allow => 0,
         FilterAction::Deny => 1,
         FilterAction::Mark => 2,
+        FilterAction::Reject => 3,
+        FilterAction::Limit => 4,
     };
-    let (match_mark, match_mask, set_mark, set_mask) = compile_mark_fields(filter)?;
+    let (limit_interval_ns, limit_burst) = match resolved.kind {
+        FilterAction::Limit => {
+            let rate = resolved
+                .rate
+                .as_deref()
+                .context("action = \"limit\" needs rate = \"N/second|minute|hour\"")?;
+            let interval = parse_rate(rate)?;
+            let burst = resolved.burst.unwrap_or(5);
+            if burst == 0 || burst > 100_000 {
+                bail!("limit burst must be 1-100000");
+            }
+            (interval, burst)
+        }
+        _ => {
+            if resolved.rate.is_some() || resolved.burst.is_some() {
+                bail!("rate/burst only valid with action = \"limit\"");
+            }
+            (0, 0)
+        }
+    };
+    let tag = filter.tag.clone().unwrap_or_default();
+    let (match_mark, match_mask, set_mark, set_mask) = compile_mark_fields(filter, resolved.kind)?;
     if from6 {
         let from = compile_cidr6_masked(&filter.from)?;
         let to = compile_cidr6_masked(&filter.to)?;
@@ -980,6 +1920,7 @@ fn compile_filter(filter: &FilterRule) -> Result<FilterCompiled> {
         for sport in &sports {
             for dport in &dports {
                 out.push(CompiledFilter6 {
+                    id,
                     from: from.0,
                     from_mask: from.1,
                     to: to.0,
@@ -995,6 +1936,11 @@ fn compile_filter(filter: &FilterRule) -> Result<FilterCompiled> {
                     match_mask,
                     set_mark,
                     set_mask,
+                    limit_interval_ns,
+                    limit_burst,
+                    tag: tag.clone(),
+                    iif_ifindex: 0,
+                    ct_mask: 0,
                 });
             }
         }
@@ -1012,6 +1958,7 @@ fn compile_filter(filter: &FilterRule) -> Result<FilterCompiled> {
     for sport in &sports {
         for dport in &dports {
             out.push(CompiledFilter {
+                id,
                 from: from.network,
                 from_mask: from.mask,
                 to: to.network,
@@ -1027,10 +1974,37 @@ fn compile_filter(filter: &FilterRule) -> Result<FilterCompiled> {
                 match_mask,
                 set_mark,
                 set_mask,
+                limit_interval_ns,
+                limit_burst,
+                tag: tag.clone(),
+                iif_ifindex: 0,
+                ct_mask: 0,
             });
         }
     }
     Ok(FilterCompiled::V4(out))
+}
+
+fn parse_rate(text: &str) -> Result<u64> {
+    let text = text.trim().to_ascii_lowercase();
+    let (count_text, unit) = text
+        .split_once('/')
+        .with_context(|| format!("rate {text:?} wants count/unit"))?;
+    let count: u64 = count_text.trim().parse().context("rate count")?;
+    if count == 0 {
+        bail!("rate count must not be 0");
+    }
+    let period_ns: u64 = match unit.trim() {
+        "s" | "sec" | "second" | "seconds" => 1_000_000_000,
+        "m" | "min" | "minute" | "minutes" => 60_000_000_000,
+        "h" | "hour" | "hours" => 3_600_000_000_000,
+        other => bail!("rate unit {other} must be second/minute/hour"),
+    };
+    let interval = period_ns / count;
+    if interval == 0 {
+        bail!("rate {} is too fast", text);
+    }
+    Ok(interval)
 }
 
 fn compile_cidr6_masked(text: &str) -> Result<([u32; 4], [u32; 4])> {
@@ -1205,6 +2179,7 @@ fn parse_legacy(name: &str, text: &str) -> Result<IfaceSpec> {
         policy_ingress_deny: false,
         filters: Vec::new(),
         filters6: Vec::new(),
+        rule_meta: Vec::new(),
         rules: Vec::new(),
         routes: Vec::new(),
         tcp_sec: 600,
@@ -1353,6 +2328,17 @@ fn parse_cidr(text: &str) -> Result<String> {
 }
 
 /// Packet byte order used by the BPF maps.
+pub fn filter_action_name(code: u8) -> &'static str {
+    match code {
+        0 => "allow",
+        1 => "drop",
+        2 => "mark",
+        3 => "reject",
+        4 => "limit",
+        _ => "unknown",
+    }
+}
+
 pub fn raw_ip(ip: Ipv4Addr) -> u32 {
     u32::from(ip).swap_bytes()
 }
@@ -1718,6 +2704,368 @@ mark_mask = "0xf"
         assert_eq!(spec.filters6[0].set_mask, 0xff);
         assert_eq!(spec.filters6[0].match_mark, 1);
         assert_eq!(spec.filters6[0].match_mask, 0xf);
+    }
+
+    #[test]
+    fn filter_reject_and_limit_compile() {
+        let spec = parse_toml(
+            "eth0",
+            r#"
+[[filter]]
+action = "reject"
+tag = "no-telnet"
+dir = "egress"
+proto = "tcp"
+dport = ["23"]
+
+[[filter]]
+action = "limit"
+tag = "dns-limit"
+dir = "egress"
+proto = "udp"
+dport = ["53"]
+rate = "10/second"
+burst = 4
+
+[[filter]]
+action = { type = "limit", rate = "5/minute" }
+dir = "egress"
+from = "::/0"
+to = "fd00:2::/64"
+proto = "udp"
+"#,
+        )
+        .unwrap();
+        assert_eq!(spec.filters.len(), 2);
+        assert_eq!(spec.filters[0].action, 3);
+        assert_eq!(spec.filters[0].tag, "no-telnet");
+        assert_eq!(spec.filters[1].action, 4);
+        assert_eq!(spec.filters[1].limit_interval_ns, 100_000_000);
+        assert_eq!(spec.filters[1].limit_burst, 4);
+        assert_eq!(spec.filters[1].tag, "dns-limit");
+        assert_eq!(spec.filters6.len(), 1);
+        assert_eq!(spec.filters6[0].action, 4);
+        assert_eq!(spec.filters6[0].limit_interval_ns, 12_000_000_000);
+        assert_eq!(spec.filters6[0].limit_burst, 5);
+    }
+
+    #[test]
+    fn filter_accept_drop_aliases() {
+        let spec = parse_toml(
+            "eth0",
+            r#"
+[[filter]]
+action = "accept"
+dir = "egress"
+
+[[filter]]
+action = "drop"
+dir = "ingress"
+"#,
+        )
+        .unwrap();
+        assert_eq!(spec.filters[0].action, 0);
+        assert_eq!(spec.filters[1].action, 1);
+    }
+
+    #[test]
+    fn new_rules_schema_builds_iface_specs() {
+        let specs = parse_book(
+            r#"
+version = 1
+
+[rules.10]
+tag = "ct-ok"
+ct_state = ["established", "related"]
+action = "accept"
+
+[rules.100]
+tag = "lan-wan"
+iif = "br0"
+oif = "enp2s0"
+saddr = "10.10.10.0/24"
+action = "accept"
+
+[rules.200]
+tag = "ssh-limit"
+proto = "tcp"
+dport = 22
+action = { type = "limit", rate = "5/minute", burst = 10 }
+
+[rules.300]
+tag = "web-dnat"
+iif = "enp2s0"
+proto = "tcp"
+dport = [8080, 8443]
+action = { type = "dnat", to = "10.10.10.20:80" }
+
+[rules.400]
+tag = "vpn-mark"
+daddr = "10.8.0.0/24"
+action = { type = "mark", fwmark = "0x100" }
+
+[rules.500]
+tag = "masq"
+oif = "enp2s0"
+saddr = "10.10.10.0/24"
+action = { type = "snat", mode = "masquerade" }
+
+[rules.600]
+tag = "no-telnet"
+proto = "tcp"
+dport = 23
+action = "reject"
+
+[rules.9999]
+tag = "default"
+action = "drop"
+"#,
+        )
+        .unwrap();
+        let names: Vec<&str> = specs.iter().map(|s| s.name.as_str()).collect();
+        assert_eq!(names, vec!["br0", "enp2s0"]);
+        let wan = specs.iter().find(|s| s.name == "enp2s0").unwrap();
+        let lan = specs.iter().find(|s| s.name == "br0").unwrap();
+        assert!(wan.masquerade);
+        assert_eq!(wan.masq_from.len(), 1);
+        assert_eq!(wan.maps.len(), 2);
+        assert_eq!(wan.maps[0].ext_port, 8080);
+        assert_eq!(wan.maps[0].internal_port, 80);
+        assert_eq!(wan.maps[1].ext_port, 8443);
+        assert_eq!(wan.maps[1].internal_port, 80);
+        assert!(lan.filters.iter().any(|f| f.id == 100 && f.action == 0));
+        let ct = wan.filters.iter().find(|f| f.id == 10).unwrap();
+        assert_eq!(ct.ct_mask, 6);
+        let limit = wan.filters.iter().find(|f| f.id == 200).unwrap();
+        assert_eq!(limit.action, 4);
+        assert_eq!(limit.limit_burst, 10);
+        let mark = wan.filters.iter().find(|f| f.id == 400).unwrap();
+        assert_eq!(mark.action, 2);
+        assert_eq!(mark.set_mark, 0x100);
+        let reject = wan.filters.iter().find(|f| f.id == 600).unwrap();
+        assert_eq!(reject.action, 3);
+        let drop = wan.filters.iter().find(|f| f.id == 9999).unwrap();
+        assert_eq!(drop.action, 1);
+        // br0 only has ingress rules; enp2s0 has egress and ingress rules.
+        assert!(lan.filters.iter().all(|f| f.dir == 2));
+    }
+
+    #[test]
+    fn new_rules_meta_covers_all_actions() {
+        let specs = parse_book(
+            r#"
+version = 1
+
+[rules.10]
+tag = "web"
+iif = "enp2s0"
+proto = "tcp"
+dport = 8080
+action = { type = "dnat", to = "10.0.0.2:80" }
+
+[rules.20]
+tag = "exit"
+oif = "enp2s0"
+saddr = "10.0.0.0/24"
+action = { type = "snat", mode = "masquerade" }
+
+[rules.30]
+tag = "to-wg"
+iif = "lan0"
+action = { type = "redirect", to = "wg0" }
+"#,
+        )
+        .unwrap();
+        let wan = specs.iter().find(|s| s.name == "enp2s0").unwrap();
+        assert!(wan
+            .rule_meta
+            .iter()
+            .any(|m| m.id == 10 && m.action == "dnat" && m.tag == "web"));
+        assert!(wan
+            .rule_meta
+            .iter()
+            .any(|m| m.id == 20 && m.action == "masquerade" && m.tag == "exit"));
+        let lan = specs.iter().find(|s| s.name == "lan0").unwrap();
+        assert!(lan
+            .rule_meta
+            .iter()
+            .any(|m| m.id == 30 && m.action == "redirect"));
+        let wg = specs.iter().find(|s| s.name == "wg0").unwrap();
+        assert_eq!(wg.steer_from, vec!["lan0".to_string()]);
+    }
+
+    #[test]
+    fn new_rules_fallback_uses_default_iface() {
+        let specs = compile_new_rules(
+            "version = 1\n[rules.1]\naction = \"accept\"\n",
+            Some("eth9"),
+        )
+        .unwrap();
+        assert_eq!(specs.len(), 1);
+        assert_eq!(specs[0].name, "eth9");
+        assert_eq!(specs[0].filters.len(), 1);
+        assert_eq!(specs[0].filters[0].dir, 1);
+        let err =
+            compile_new_rules("version = 1\n[rules.1]\naction = \"accept\"\n", None).unwrap_err();
+        assert!(err.to_string().contains("no hookpoint"), "{err:#}");
+    }
+
+    #[test]
+    fn new_rules_snat_can_match_iif() {
+        let specs = parse_book(
+            r#"
+version = 1
+
+[rules.900]
+tag = "masq"
+iif = "bridge0"
+oif = "ens33"
+action = { type = "snat", mode = "masquerade" }
+"#,
+        )
+        .unwrap();
+        assert_eq!(specs.len(), 1);
+        assert_eq!(specs[0].name, "ens33");
+        assert!(specs[0].masquerade);
+        assert_eq!(specs[0].masq_ifaces, vec!["bridge0".to_string()]);
+    }
+
+    #[test]
+    fn new_rules_reject_bad_input() {
+        assert!(parse_book("version = 2\n[rules.1]\naction = \"accept\"\n").is_err());
+        assert!(parse_book("[rules.1]\naction = \"log\"\n").is_err());
+        assert!(parse_book(
+            "[rules.1]\niif = \"eth0\"\nproto = \"tcp\"\naction = { type = \"dnat\" }\n"
+        )
+        .is_err());
+        assert!(parse_book(
+            "[rules.1]\niif = \"eth0\"\nct_state = [\"bogus\"]\naction = \"accept\"\n"
+        )
+        .is_err());
+    }
+
+    #[test]
+    fn indexed_rules_use_explicit_ids_and_order() {
+        let spec = parse_toml(
+            "eth0",
+            r#"
+[rules.200]
+action = "limit"
+tag = "dns"
+dir = "egress"
+proto = "udp"
+dport = ["53"]
+rate = "10/second"
+burst = 3
+
+[rules.10]
+action = "reject"
+tag = "ssh"
+dir = "egress"
+proto = "tcp"
+dport = ["22"]
+"#,
+        )
+        .unwrap();
+        assert_eq!(spec.filters.len(), 2);
+        assert_eq!(spec.filters[0].id, 10);
+        assert_eq!(spec.filters[0].action, 3);
+        assert_eq!(spec.filters[0].tag, "ssh");
+        assert_eq!(spec.filters[1].id, 200);
+        assert_eq!(spec.filters[1].action, 4);
+        assert_eq!(spec.filters[1].limit_burst, 3);
+        let err = parse_toml(
+            "eth0",
+            "[rules.10]\nindex = 10\naction = \"allow\"\ndir = \"egress\"\n",
+        )
+        .unwrap_err();
+        assert!(err.to_string().contains("must not set index"), "{err:#}");
+        let err = parse_toml(
+            "eth0",
+            "[rules.10]\naction = \"allow\"\ndir = \"egress\"\n[[filter]]\naction = \"deny\"\ndir = \"ingress\"\n",
+        )
+        .unwrap_err();
+        assert!(err.to_string().contains("not both"), "{err:#}");
+    }
+
+    #[test]
+    fn legacy_filter_accepts_explicit_index() {
+        let spec = parse_toml(
+            "eth0",
+            r#"
+[[filter]]
+index = 42
+action = "deny"
+dir = "egress"
+
+[[filter]]
+action = "allow"
+dir = "egress"
+"#,
+        )
+        .unwrap();
+        assert_eq!(spec.filters[0].id, 42);
+        assert_eq!(spec.filters[1].id, 0);
+        let err = parse_toml(
+            "eth0",
+            "[[filter]]\nindex = 5\naction = \"deny\"\ndir = \"egress\"\n[[filter]]\nindex = 5\naction = \"allow\"\ndir = \"egress\"\n",
+        )
+        .unwrap_err();
+        assert!(err.to_string().contains("duplicate rule index"), "{err:#}");
+    }
+
+    #[test]
+    fn parse_book_accepts_iface_indexed_rules() {
+        let specs = parse_book(
+            r#"
+[[iface]]
+name = "enp2s0"
+
+[iface.rules.100]
+action = "allow"
+dir = "egress"
+
+[iface.rules.20]
+action = "reject"
+tag = "ssh"
+dir = "ingress"
+proto = "tcp"
+dport = ["22"]
+"#,
+        )
+        .unwrap();
+        assert_eq!(specs.len(), 1);
+        assert_eq!(specs[0].filters.len(), 2);
+        assert_eq!(specs[0].filters[0].id, 20);
+        assert_eq!(specs[0].filters[1].id, 100);
+    }
+
+    #[test]
+    fn filter_limit_validation() {
+        assert!(parse_toml("eth0", "[[filter]]\naction = \"limit\"\ndir = \"egress\"\n").is_err());
+        assert!(parse_toml(
+            "eth0",
+            "[[filter]]\naction = \"limit\"\ndir = \"egress\"\nrate = \"5/second\"\nburst = 0\n"
+        )
+        .is_err());
+        assert!(parse_toml(
+            "eth0",
+            "[[filter]]\naction = \"allow\"\ndir = \"egress\"\nrate = \"5/second\"\n"
+        )
+        .is_err());
+        assert!(parse_toml(
+            "eth0",
+            "[[filter]]\naction = \"limit\"\ndir = \"egress\"\nrate = \"5/day\"\n"
+        )
+        .is_err());
+        assert!(parse_toml(
+            "eth0",
+            "[[filter]]\naction = \"limit\"\ndir = \"egress\"\nrate = \"0/second\"\n"
+        )
+        .is_err());
+        assert_eq!(parse_rate("100/s").unwrap(), 10_000_000);
+        assert_eq!(parse_rate("1/hour").unwrap(), 3_600_000_000_000);
+        assert_eq!(parse_rate("3/minutes").unwrap(), 20_000_000_000);
     }
 
     #[test]

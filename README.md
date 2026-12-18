@@ -2,7 +2,7 @@
 
 <p align="center"><img src="logo.svg" width="180" alt="craba"></p>
 
-craba 是一个基于 Rust 与 TC eBPF 的单机网络数据面，参考并借鉴了 [Calico](https://github.com/projectcalico/calico) 与 [Cilium](https://github.com/cilium/cilium) 的设计与实现。它面向 NAS、家庭服务器等单机运行多类容器与虚拟化服务的场景，用一份配置在出口上做伪装、静态端口发布、过滤和策略路由，对应 Calico / Cilium 在单机节点上的这一层数据面。
+craba 是一个基于 Rust 与 TC eBPF 的单机网络数据面，参考并借鉴了 [Calico](https://github.com/projectcalico/calico) 与 [Cilium](https://github.com/cilium/cilium) 的设计与实现。它面向 NAS、家庭服务器等单机运行多类容器与虚拟化服务的场景，用一份规则配置按 `[rules.<id>]` 对数据包做伪装、端口映射、过滤、限速和标记，风格接近 sing-box / xray 的规则模型，对应 Calico / Cilium 在单机节点上的这一层数据面。
 
 ## 背景
 
@@ -12,30 +12,31 @@ Docker、Podman、nerdctl、LXC、Incus、libvirtd、systemd-nspawn、kiri 等�
 
 ## 设计
 
-craba 将数据面从各运行时中解耦出来。容器与虚拟化工具仍然负责创建网卡、分配地址、建立桥接与直连路由；craba 不创建、不管理虚拟网卡，只在网卡就绪后，按一份 `config.toml` 对经过指定网卡的流量执行处理。
+craba 将数据面从各运行时中解耦出来。容器与虚拟化工具仍然负责创建网卡、分配地址、建立桥接与直连路由；craba 不创建、不管理虚拟网卡，只在网卡就绪后，按规则对经过指定网卡的流量执行处理。
 
 ```text
 运行时 / 虚拟化            craba
 ─────────────────         ─────────────────────────────
-创建桥、veth、tap         接管出口网卡，读取已有地址
-分配 IP、配置直连路由      NAT / 端口转发 / 过滤 / 策略路由
+创建桥、veth、tap         按规则自动挂载 TC eBPF
+分配 IP、配置直连路由      伪装 / 端口映射 / 过滤 / 限速 / 标记
 ```
 
 因此，网络设备的生命周期由创建方掌握，策略则由 craba 集中管理。两者通过网卡这一明确边界解耦，互不接管对方的职责。
 
 ## 特性
 
-- **出口接管**：通过 `[[iface]] name = "..."` 声明出口，在其上挂载 TC eBPF 程序。
-- **IPv4 / IPv6 伪装**：按源网段、目的网段或入接口选择性 SNAT，支持分片与 ICMP 差错报文。
-- **端口转发**：TCP/UDP 端口或端口段映射，支持来源限制与 hairpin（内网访问发布端口）。
-- **过滤与标记**：按方向、协议、源/目的网段、端口和 fwmark 顺序匹配，执行放行、丢弃或写入 mark。
-- **策略路由**：按来源网段生成 `ip rule` 与 `ip route`，优先级固定在 20000–20999。`steer_from` 在进接口上 `bpf_redirect` 到本段出口，不写 `from` 规则。
+- **规则驱动**：规则写在 `[rules.<id>]`，按数字 ID 升序匹配；支持 `iif` / `oif` / `saddr` / `daddr` / `proto` / `sport` / `dport` / `ct_state`，规则 ID 显示在日志、STATS 和 TUI。
+- **自动挂载**：按规则里的 `iif` / `oif` 自动在对应网卡挂载 TC eBPF 程序；没有接口字段时回退到默认路由出口。
+- **伪装**：`snat` / `masquerade` 动作支持按来源网段或入接口选择性 SNAT，支持分片与 ICMP 差错报文。
+- **端口映射**：`dnat` 动作支持 TCP/UDP 端口、端口段、来源限制和 IPv6；命中 DNAT 的入站包自动放行。
+- **过滤与限速**：`accept` / `drop` / `reject` / `mark` / `limit`；`limit` 使用 per-CPU 令牌桶，超限丢弃并单独计数。
 - **动态配置**：监听配置文件与网卡变化，增删配置无需重启进程。
-- **控制面**：通过 Unix socket 查询状态、在运行时增删映射。
+- **TUI 与观测**：Ring Buffer 聚合 `drop` / `reject` / `limit` 事件（文本或 `--format json`）；交互终端里的 `craba status` 或前台 `craba run` 显示 htop 风格面板。
+- **命令**：`craba check` / `status` / `stats [--json]` / `reload` 快捷子命令。
 
 ## 工作边界
 
-craba 不创建网卡、不分配地址，也不运行 DHCP 或 VPN。容器桥保留直连路由，不写入 `[[iface]]`。craba 只接管配置中声明的出口网卡，读取其现有地址：转发出去的包做伪装，打到这块网卡自己地址上的端口做映射；`redirect_from` 会在列出的 LAN 口上为这份映射做 hairpin；`steer_from` 在列出的进接口上把转发送到这段出口。本机自己发出的包不改写。未声明的网卡不会被挂载程序。
+craba 不创建网卡、不分配地址，也不运行 DHCP 或 VPN。规则里的 `oif` 通常是物理口、WireGuard、tun 或 veth；`iif` 可以是容器桥。craba 只接管规则涉及到的网卡，读取其现有地址：转发出去的包按规则做 SNAT/DNAT/过滤/打标，打到被接管网卡地址上的端口按 DNAT 规则映射；本机自己发出的包不改写。
 
 ## 构建与安装
 
@@ -57,16 +58,44 @@ sudo systemctl enable --now craba
 ## 配置示例
 
 ```toml
-[[iface]]
-name = "enp2s0"
+version = 1
 
-[[iface.map]]
+[rules.200]
+tag = "web-dnat"
+iif = "enp2s0"
 proto = "tcp"
-ext = "8080"
-dst = "10.10.10.20:80"
+dport = [8080, 8443]
+action = { type = "dnat", to = "10.10.10.20:80" }
+
+[rules.500]
+tag = "masq"
+oif = "enp2s0"
+saddr = "10.10.10.0/24"
+action = { type = "snat", mode = "masquerade" }
+
+[rules.9999]
+tag = "default"
+action = "drop"
 ```
 
-`ext` 为外部端口，应避免使用 `80`、`22` 等常用端口。字段说明、过滤与 mark、双接口容器、VPN 命名空间等完整用法见 [wiki](wiki/Home.md)，完整示例见 [`config.example.toml`](config.example.toml)。
+规则写在 `[rules.<id>]` 里，按数字 ID 升序匹配；挂载的网卡和方向从规则的 `iif` / `oif` 自动推断（`iif` 入方向、`oif` 出方向，都没有时用默认出口）。支持匹配 `iif` / `oif` / `saddr` / `daddr` / `proto` / `sport` / `dport` / `ct_state`，动作支持 `accept` / `drop` / `reject` / `limit` / `mark` / `snat` / `masquerade` / `dnat` / `redirect`。字段说明见 [wiki](wiki/Home.md)，完整示例见 [`config.example.toml`](config.example.toml)。
+
+## TUI
+
+有终端时，前台 `craba run` 或 `craba status`（连接正在运行的守护进程）会进入 TUI；`--no-tui` 输出纯文本。常用按键：
+
+```text
+↑↓ / j k     移动选中项
+PgUp / PgDn  翻页
+1 2 3        切换 Traffic / Rules / Events 面板
+Enter        查看详情
+/            过滤当前面板
+s            切换 Rules 排序（ID / HITS / BYTES / LAST）
+p            暂停 / 继续数据采集
+r            立即刷新
+?            帮助
+q            退出
+```
 
 ## 测试
 
@@ -75,7 +104,7 @@ cargo test
 sudo CRABA=target/debug/craba tests/netns.sh
 ```
 
-`tests/netns.sh` 使用 network namespace 覆盖 NAT、端口映射、过滤与策略路由等场景。`tests/external.sh` 与 `tests/capture.sh` 需要可访问外网且 nftables 为空的机器，默认不运行。
+`tests/netns.sh` 使用 network namespace 覆盖 NAT、端口映射、过滤、限速、拒绝、策略路由、IPv6 和 TUI/控制面相关场景。`tests/external.sh` 与 `tests/capture.sh` 需要可访问外网且 nftables 为空的机器，默认不运行。
 
 ## 文档
 
